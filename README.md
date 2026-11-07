@@ -1,0 +1,84 @@
+# claude-session-ledger
+
+A project manager for Claude Code that keeps a ledger of the projects you work on and the sessions you spend on them, without relying on the model to remember to do it. The plugin id is `pm-flow` and its CLI is `pm`.
+
+- **Deterministic hooks own the session lifecycle.** `SessionStart`, `PostToolUse` and `SessionEnd` hooks (`bin/pm-hook`) bind each Claude session to a project, open and close its PM session, count commits and record the PR URL from `git`/`gh` calls, and recover sessions that never ended. Hooks never call a model themselves; `SessionStart` and `SessionEnd` start the detached journal worker, which does.
+- **One writer per artifact.** Every write to `.pm-state.json` goes through `pmflow/state.py` (used by the `pm` CLI and the hooks): locked and atomic. The journal worker writes `implementation-log.md`. Everything else has a single named owner, listed in [FLOW.md](FLOW.md) (invariant I1).
+- **A locked-down, detached journal worker.** After a session ends, a background worker runs `claude -p` over the transcript with `--safe-mode --tools "" --strict-mcp-config`, a JSON schema for its answer, a per-run `--max-budget-usd`, an allowlisted environment, an empty scratch working directory, a timeout and a daily spend cap. Python validates and redacts the answer before writing a daily entry to `implementation-log.md`.
+- **A grounding gate before anything is posted to a ticket.** The gate exists (`pmflow/gate.py`): a sentence passes only if verbatim quotes of the user's own words cover it. The component that posts to tickets is not built yet, so nothing is posted today.
+
+[FLOW.md](FLOW.md) is the full spec: project and session states, events, owners, invariants and knobs. It also lists what is specified but not yet implemented (section 5): day close, the ticket adapter and `pm ticket`, `pm doctor`.
+
+## Requirements
+
+- Python 3.11 or newer (standard library only)
+- Claude Code CLI recent enough to support `claude -p --safe-mode`
+- git
+- Optional: `gh` (PR detection), Basic Memory `bm` (durable notes)
+- POSIX only (uses `fcntl`). Tested on Linux with Python 3.12 and 3.14. The test suite reads `/proc` and does not run on macOS.
+
+## Install
+
+```
+claude plugin marketplace add mateo-di/claude-session-ledger
+claude plugin install pm-flow@claude-session-ledger
+```
+
+The marketplace is named `claude-session-ledger` and lists one plugin, `pm-flow`. To use the CLI outside Claude Code, put `bin/pm` on your `PATH`.
+
+## Project layout
+
+A project is a directory under one of the project roots that contains a `.pm-state.json` (schema v3.0, created by `pm scaffold`):
+
+```
+~/projects/my-project/
+  .pm-state.json          # state, owned by `pm`
+  README.md               # status and goals, edited by you or the in-session agent
+  workplan.md
+  implementation-log.md   # daily entries, written by the journal worker
+  testing-plan.md
+```
+
+A working directory resolves to the nearest ancestor project; failing that, to the single active project whose `links.ticket` contains the ticket id found in the branch name (`sc-12345`-style, five or more digits). Anything else is shown as unresolved and never guessed. Directories named `meta`, `learnings`, `sessions`, `decisions`, `tools`, `test`, `oncall`, `_templates`, `.obsidian` and dot-directories are not projects.
+
+`pm scaffold` fills the standard files from templates. For each file it looks in `~/.claude/templates/` first, so you can override any of them, and falls back to the copies shipped in this repository's `templates/` directory (`pm-state-template.json`, `readme-template.md`, `workplan-template.md`, `implementation-log-template.md`, `testing-plan-template.md`).
+
+## Configuration
+
+`.claude-plugin/plugin.json` declares four options: `projects_roots`, `bm_projects`, `ticket_adapter` and `ticket_autopost`. The code currently reads its settings from environment variables only, and the two ticket options have no effect yet because ticketing is not implemented. Set the variables below in the environment Claude Code runs in:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `PM_PROJECTS_ROOTS` | project roots, separated by `:` | `~/projects` and `~/projects-work` |
+| `PM_FLOW_DATA` | plugin data directory (claims, queue, day ledgers, cost file, error log) | `$XDG_STATE_HOME/pm-flow`, else `~/.local/state/pm-flow` |
+| `PM_FLOW_CLAUDE` | the `claude` binary the journal child runs | `claude` |
+| `PM_FLOW_JOURNAL_MODEL` | model for the journal child | `sonnet` |
+| `PM_FLOW_JOURNAL_BUDGET` | `--max-budget-usd` for one child run | `1.0` |
+| `PM_FLOW_JOURNAL_DAILY_USD` | model spend per local day; once reached, jobs stay queued until the next day | `5` |
+| `PM_FLOW_BM_WRITES` | `1` lets the worker and `pm correct` write Basic Memory notes | off |
+| `PM_FLOW_BM` | the `bm` binary | `bm` |
+| `PM_FLOW_BM_CONFIG_DIR` | when set, passed to `bm` as `BASIC_MEMORY_CONFIG_DIR`; otherwise `bm` inherits your environment | unset |
+| `PM_BM_PROJECTS` | `label=project` pairs mapping a project's `bm_project` label to an installed Basic Memory project | `personal=main,work=main` |
+
+The first project root is treated as `personal` and any later root as `work` when `pm` infers `bm_project`. Hooks do nothing when `PM_HEADLESS=1` or `PM_DEPTH` is above 0; the journal child runs with both set so it cannot trigger itself.
+
+## Privacy and safety
+
+- **Transcript text goes to the model.** The journal worker sends a reduced form of each session transcript to the model named in `PM_FLOW_JOURNAL_MODEL`, after a pattern-based (best-effort) secret redaction: what you typed; the assistant's text replies, each clipped to 1500 characters; one line per tool call (`TOOL <name>: <arg>`) with the first of its command, file path, pattern, URL, query, path or description, clipped to 300 characters; and the options you picked in AskUserQuestion prompts. Tool output (file contents, command results) is not sent. Do not enable the plugin on sessions whose content must not leave your machine.
+- **Auth.** The child gets `HOME` and `CLAUDE_CONFIG_DIR` so that it can use your Claude login (claude.ai or Console). Its environment is otherwise an allowlist (`PATH`, `USER`, `LOGNAME`, `LANG`/`LC_*`, `XDG_*`, `DBUS_SESSION_BUS_ADDRESS`). It does not receive `ANTHROPIC_API_KEY` or Bedrock/Vertex variables, so setups that authenticate only through those will see journal jobs fail.
+- **Spend.** Each child run is capped by `PM_FLOW_JOURNAL_BUDGET` and total spend per local day by `PM_FLOW_JOURNAL_DAILY_USD`. Jobs over the cap wait; they are not dropped.
+- **No tools.** The child runs with no tools and no MCP servers, in an empty scratch directory, with a 300 s timeout. Its only output is JSON checked against a schema.
+- **Basic Memory writes are off** until you set `PM_FLOW_BM_WRITES=1`.
+- **Ticket posting is not implemented yet** (day close and the ticket adapter, see FLOW.md section 5), so pm-flow posts nothing to any ticket today. Once it exists, the intended rule is that a comment is auto-posted only if it passes the grounding gate and you have switched `ticket_autopost` to `aligned`; the default, `shadow`, will only record what would be posted. Free-form comments, replies, tickets you do not own and ticket creation will always need your approval.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests
+```
+
+Run it from the repository root. The tests use stub `claude` and `bm` binaries and temporary directories.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

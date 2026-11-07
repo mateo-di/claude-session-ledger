@@ -1,0 +1,11 @@
+#!/usr/bin/env -S python3 -I
+import os
+import sys
+
+# -I ignores PYTHONPATH and the script directory, so add the repo root ourselves.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from pmflow.legacy import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""pm-scaffold: Standardize project folder structure and manage session lifecycle.
+
+Subcommands:
+  audit         Scan projects and report structure compliance
+  scaffold      Create missing standard files from templates
+  migrate       Upgrade .pm-state.json to v3.0 schema
+  trim          Strip unfilled placeholder content from markdown files
+  full          Run audit → scaffold → migrate → trim
+  session-start Mark a session as active in .pm-state.json
+  session-end   Close an active session and record to history
+"""
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+
+SKIP_DIRS = {"meta", "learnings", "sessions", "decisions", "tools", "test", ".obsidian"}
+REQUIRED_FILES = [".pm-state.json", "README.md", "workplan.md", "implementation-log.md", "testing-plan.md"]
+TEMPLATES_DIR = Path.home() / ".claude" / "templates"
+DEFAULT_DIRS = [Path.home() / "projects"]
+PROJECTS_WORK = Path.home() / "projects-work"
+
+V3_KNOWN_KEYS = {
+    "version", "project_id", "bm_project", "created",
+    "current_session", "sessions_history",
+    "stats", "health", "links", "custom",
+}
+
+TEMPLATE_MAP = {
+    ".pm-state.json": "pm-state-template.json",
+    "README.md": "readme-template.md",
+    "workplan.md": "workplan-template.md",
+    "implementation-log.md": "implementation-log-template.md",
+    "testing-plan.md": "testing-plan-template.md",
+}
+
+# Patterns that indicate unfilled template placeholders
+# Match {{word}} but NOT ${{ }} (GitHub Actions) or {{ with dots (Jinja/code)
+PLACEHOLDER_RE = re.compile(r"(?<!\$)\{\{[\w\s]+\}\}")
+PENDING_ONLY_RE = re.compile(r"^\s*\|.*Pending.*\|\s*$")
+
+
+# ─── Data Classes ─────────────────────────────────────────────────────────────
+
+@dataclass
+class ProjectAudit:
+    name: str
+    path: Path
+    existing_files: list[str] = field(default_factory=list)
+    missing_files: list[str] = field(default_factory=list)
+    pm_version: str | None = None
+    has_bm_project: bool = False
+    is_empty: bool = False
+    is_migrated: bool = False
+    file_count: int = 0
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def today_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def infer_bm_project(project_path: Path) -> str:
+    return "work" if "projects-work" in str(project_path) else "personal"
+
+
+def read_json(path: Path) -> dict:
+    with open(path) as f:
+        return json.load(f)
+
+
+def write_json(path: Path, data: dict) -> None:
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def discover_projects(dirs: list[Path]) -> list[Path]:
+    """Find all project directories, skipping non-project folders."""
+    projects = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for child in sorted(d.iterdir()):
+            if not child.is_dir():
+                continue
+            if child.name in SKIP_DIRS or child.name.startswith("."):
+                continue
+            projects.append(child)
+    return projects
+
+
+def render_template(template_name: str, placeholders: dict) -> str:
+    """Read a template file and fill placeholders."""
+    template_path = TEMPLATES_DIR / template_name
+    if not template_path.exists():
+        raise FileNotFoundError(f"Template not found: {template_path}")
+    content = template_path.read_text()
+    for key, value in placeholders.items():
+        content = content.replace(f"{{{{{key}}}}}", value)
+    return content
+
+
+# ─── Audit ────────────────────────────────────────────────────────────────────
+
+def audit_project(project_path: Path) -> ProjectAudit:
+    audit = ProjectAudit(name=project_path.name, path=project_path)
+
+    # Count all files (not dirs)
+    all_items = list(project_path.iterdir())
+    audit.file_count = sum(1 for item in all_items if item.is_file())
+    audit.is_empty = audit.file_count == 0
+
+    # Check for MIGRATED_TO.md
+    audit.is_migrated = (project_path / "MIGRATED_TO.md").exists()
+
+    # Check required files
+    for fname in REQUIRED_FILES:
+        if (project_path / fname).exists():
+            audit.existing_files.append(fname)
+        else:
+            audit.missing_files.append(fname)
+
+    # Read .pm-state.json metadata
+    pm_path = project_path / ".pm-state.json"
+    if pm_path.exists():
+        try:
+            data = read_json(pm_path)
+            audit.pm_version = data.get("version")
+            audit.has_bm_project = "bm_project" in data
+        except (json.JSONDecodeError, OSError):
+            audit.pm_version = "INVALID"
+
+    return audit
+
+
+def cmd_audit(args) -> list[ProjectAudit]:
+    dirs = [Path(d) for d in args.dirs] if args.dirs else DEFAULT_DIRS
+    if PROJECTS_WORK.is_dir() and PROJECTS_WORK not in dirs:
+        dirs.append(PROJECTS_WORK)
+
+    projects = discover_projects(dirs)
+    audits = [audit_project(p) for p in projects]
+
+    if getattr(args, "json_output", False):
+        _print_audit_json(audits)
+    else:
+        _print_audit_table(audits)
+
+    return audits
+
+
+def _print_audit_table(audits: list[ProjectAudit]) -> None:
+    # Summary stats — exclude migrated from active counts
+    total = len(audits)
+    migrated = sum(1 for a in audits if a.is_migrated)
+    active = [a for a in audits if not a.is_migrated]
+    active_count = len(active)
+    complete = sum(1 for a in active if not a.missing_files)
+    empty = sum(1 for a in active if a.is_empty)
+    has_pm = sum(1 for a in active if ".pm-state.json" in a.existing_files)
+    has_bm = sum(1 for a in active if a.has_bm_project)
+
+    # Version distribution (active only)
+    versions: dict[str, int] = {}
+    for a in active:
+        v = a.pm_version or "none"
+        versions[v] = versions.get(v, 0) + 1
+
+    pct = complete * 100 // active_count if active_count else 0
+    print(f"\n{'=' * 70}")
+    print(f"  Project Audit Report")
+    print(f"{'=' * 70}")
+    print(f"  Total projects:      {total} ({active_count} active, {migrated} migrated)")
+    print(f"  Complete (5/5):      {complete}/{active_count} ({pct}%)")
+    print(f"  Has .pm-state.json:  {has_pm}")
+    print(f"  Has bm_project:      {has_bm}")
+    print(f"  Empty:               {empty}")
+    print(f"  Schema versions:     {versions}")
+    print(f"{'=' * 70}\n")
+
+    # Per-project detail
+    header = f"  {'Project':<50} {'Files':>5}  {'Version':>8}  {'Flags'}"
+    print(header)
+    print(f"  {'-' * 78}")
+
+    for a in sorted(audits, key=lambda x: x.name):
+        files = f"{len(a.existing_files)}/5"
+        version = a.pm_version or "none"
+        flags = []
+        if a.is_empty:
+            flags.append("[EMPTY]")
+        if a.is_migrated:
+            flags.append("[MIGRATED]")
+        if a.missing_files:
+            flags.append(f"missing: {', '.join(a.missing_files)}")
+        if not a.has_bm_project and ".pm-state.json" in a.existing_files:
+            flags.append("[no bm_project]")
+
+        flag_str = " ".join(flags)
+        print(f"  {a.name:<50} {files:>5}  {version:>8}  {flag_str}")
+
+    print()
+
+
+def _print_audit_json(audits: list[ProjectAudit]) -> None:
+    data = []
+    for a in audits:
+        data.append({
+            "name": a.name,
+            "path": str(a.path),
+            "existing_files": a.existing_files,
+            "missing_files": a.missing_files,
+            "pm_version": a.pm_version,
+            "has_bm_project": a.has_bm_project,
+            "is_empty": a.is_empty,
+            "is_migrated": a.is_migrated,
+            "file_count": a.file_count,
+        })
+    print(json.dumps(data, indent=2))
+
+
+# ─── Scaffold ─────────────────────────────────────────────────────────────────
+
+def cmd_scaffold(args) -> None:
+    dirs = [Path(d) for d in args.dirs] if args.dirs else DEFAULT_DIRS
+    if PROJECTS_WORK.is_dir() and PROJECTS_WORK not in dirs:
+        dirs.append(PROJECTS_WORK)
+
+    projects = discover_projects(dirs)
+    only = getattr(args, "only", None)
+    if only:
+        projects = [p for p in projects if p.name in only]
+    dry_run = args.dry_run
+    total_created = 0
+
+    for project_path in projects:
+        audit = audit_project(project_path)
+
+        if audit.is_migrated:
+            continue
+
+        if not audit.missing_files:
+            continue
+
+        # Get created date from .pm-state.json if it exists
+        created_date = today_str()
+        pm_path = project_path / ".pm-state.json"
+        if pm_path.exists():
+            try:
+                data = read_json(pm_path)
+                raw = data.get("created", "")
+                if raw:
+                    created_date = raw[:10]  # Extract date portion
+            except (json.JSONDecodeError, OSError):
+                pass
+
+        placeholders = {
+            "PROJECT_NAME": project_path.name,
+            "DATE": today_str(),
+            "CREATED_DATE": created_date,
+            "BM_PROJECT": infer_bm_project(project_path),
+        }
+
+        for fname in audit.missing_files:
+            target = project_path / fname
+            template_name = TEMPLATE_MAP.get(fname)
+            if not template_name:
+                continue
+
+            try:
+                content = render_template(template_name, placeholders)
+            except FileNotFoundError as e:
+                print(f"  WARN: {e}")
+                continue
+
+            if dry_run:
+                print(f"  [DRY-RUN] Would create: {target}")
+            else:
+                target.write_text(content)
+                print(f"  Created: {target}")
+            total_created += 1
+
+    action = "Would create" if dry_run else "Created"
+    print(f"\n  {action} {total_created} files across {len(projects)} projects.\n")
+
+
+# ─── Migrate ──────────────────────────────────────────────────────────────────
+
+def migrate_pm_state(project_path: Path, dry_run: bool) -> dict | None:
+    """Migrate a .pm-state.json to v3.0. Returns migration report or None if skipped."""
+    pm_path = project_path / ".pm-state.json"
+    if not pm_path.exists():
+        return None
+
+    try:
+        old = read_json(pm_path)
+    except (json.JSONDecodeError, OSError) as e:
+        return {"project": project_path.name, "status": "error", "reason": str(e)}
+
+    old_version = old.get("version")
+    if old_version == "3.0":
+        return {"project": project_path.name, "status": "skipped", "reason": "already v3.0"}
+
+    # Build v3.0 structure
+    new: dict = {
+        "version": "3.0",
+        "project_id": old.get("project_id", project_path.name),
+        "bm_project": old.get("bm_project", infer_bm_project(project_path)),
+        "created": old.get("created", now_iso()),
+    }
+
+    # ── current_session ──
+    # v2.0 uses "session", v1.0 uses "current_session"
+    if "current_session" in old:
+        new["current_session"] = old["current_session"]
+    elif "session" in old:
+        session = old["session"]
+        if isinstance(session, dict):
+            is_active = session.get("active", False)
+            if is_active and session.get("started"):
+                new["current_session"] = {
+                    "started": session["started"],
+                    "focus": session.get("focus"),
+                    "completed_todos": 0,
+                    "commits": 0,
+                    "decisions": [],
+                }
+            else:
+                new["current_session"] = None
+        else:
+            new["current_session"] = None
+    else:
+        new["current_session"] = None
+
+    # ── sessions_history ──
+    new["sessions_history"] = old.get("sessions_history", [])
+
+    # ── stats ──
+    old_stats = old.get("stats", {})
+    old_health = old.get("health", {})
+    new["stats"] = {
+        "total_sessions": old_stats.get("total_sessions", 0),
+        "total_time_minutes": old_stats.get("total_time_minutes", 0),
+        "total_commits": old_stats.get("total_commits", 0),
+        "last_activity": (
+            old_stats.get("last_activity")
+            or old_health.get("last_activity")
+            or old.get("created", now_iso())
+        ),
+        "completion_percentage": old_stats.get("completion_percentage", 0),
+        "goals_completed": old_stats.get("goals_completed", 0),
+        "goals_total": old_stats.get("goals_total", 0),
+    }
+
+    # ── health ──
+    new["health"] = {
+        "status": old_health.get("status", "active"),
+        "blockers": old_health.get("blockers", []),
+    }
+
+    # ── links ──
+    old_links = old.get("links", {})
+    old_related = old.get("related", {})
+    old_pr = old.get("pr")
+
+    new["links"] = {
+        "repository": old_links.get("repository") or old_related.get("repo"),
+        "branch": old_links.get("branch") or old_related.get("branch"),
+        "ticket": old_links.get("ticket") or old_related.get("ticket"),
+        "pr": None,
+    }
+
+    # Handle pr field: simple value → links.pr, complex object → custom.pr
+    if old_links.get("pr"):
+        if isinstance(old_links["pr"], (str, int)):
+            new["links"]["pr"] = old_links["pr"]
+        else:
+            new["links"]["pr"] = None  # complex pr goes to custom
+    elif old_pr is not None:
+        if isinstance(old_pr, (str, int)):
+            new["links"]["pr"] = old_pr
+        # Complex pr objects handled below in custom
+
+    # ── custom (everything unrecognized) ──
+    custom = old.get("custom", {})
+    for key, value in old.items():
+        if key not in V3_KNOWN_KEYS and key not in ("session", "related", "metadata"):
+            custom[key] = value
+
+    # Move complex pr to custom if it's an object
+    if old_pr is not None and isinstance(old_pr, dict):
+        custom["pr"] = old_pr
+    if old_links.get("pr") and isinstance(old_links["pr"], dict):
+        custom["pr"] = old_links["pr"]
+
+    # Preserve related.path in custom if it existed
+    if old_related.get("path"):
+        custom["related_path"] = old_related["path"]
+
+    # Preserve metadata if it existed (some old files have this)
+    if "metadata" in old:
+        custom["metadata"] = old["metadata"]
+
+    new["custom"] = custom
+
+    changes = []
+    if old_version != "3.0":
+        changes.append(f"version: {old_version} → 3.0")
+    if "bm_project" not in old:
+        changes.append(f"added bm_project: {new['bm_project']}")
+    if "session" in old and "current_session" not in old:
+        changes.append("session → current_session")
+    if "related" in old:
+        changes.append("related → links")
+    if custom and custom != old.get("custom", {}):
+        custom_keys = [k for k in custom if k not in old.get("custom", {})]
+        if custom_keys:
+            changes.append(f"moved to custom: {', '.join(custom_keys)}")
+
+    report = {
+        "project": project_path.name,
+        "status": "migrated" if not dry_run else "would_migrate",
+        "old_version": old_version,
+        "changes": changes,
+    }
+
+    if not dry_run:
+        write_json(pm_path, new)
+
+    return report
+
+
+def cmd_migrate(args) -> None:
+    dirs = [Path(d) for d in args.dirs] if args.dirs else DEFAULT_DIRS
+    if PROJECTS_WORK.is_dir() and PROJECTS_WORK not in dirs:
+        dirs.append(PROJECTS_WORK)
+
+    projects = discover_projects(dirs)
+    dry_run = args.dry_run
+    reports = []
+
+    for project_path in projects:
+        report = migrate_pm_state(project_path, dry_run)
+        if report:
+            reports.append(report)
+
+    # Print results
+    migrated = [r for r in reports if r["status"] in ("migrated", "would_migrate")]
+    skipped = [r for r in reports if r["status"] == "skipped"]
+    errors = [r for r in reports if r["status"] == "error"]
+
+    prefix = "[DRY-RUN] " if dry_run else ""
+    print(f"\n{'=' * 70}")
+    print(f"  {prefix}Migration Report")
+    print(f"{'=' * 70}")
+    print(f"  Migrated:  {len(migrated)}")
+    print(f"  Skipped:   {len(skipped)}")
+    print(f"  Errors:    {len(errors)}")
+    print(f"{'=' * 70}\n")
+
+    for r in migrated:
+        print(f"  {r['project']}: {r['old_version']} → 3.0")
+        for change in r.get("changes", []):
+            print(f"    - {change}")
+
+    for r in errors:
+        print(f"  ERROR {r['project']}: {r['reason']}")
+
+    print()
+
+
+# ─── Trim ─────────────────────────────────────────────────────────────────────
+
+def _parse_sections(content: str) -> list[dict]:
+    """Parse markdown into sections: [{heading, level, start_line, end_line, lines}]."""
+    lines = content.split("\n")
+    sections: list[dict] = []
+    current: dict | None = None
+
+    for i, line in enumerate(lines):
+        heading_match = re.match(r"^(#{1,6})\s+(.+)", line)
+        if heading_match:
+            if current is not None:
+                current["end_line"] = i
+            current = {
+                "heading": heading_match.group(2).strip(),
+                "level": len(heading_match.group(1)),
+                "start_line": i,
+                "end_line": len(lines),
+                "lines": [],
+            }
+            sections.append(current)
+        elif current is not None:
+            current["lines"].append(line)
+
+    if current is not None:
+        current["end_line"] = len(lines)
+
+    return sections
+
+
+def _section_is_placeholder_only(section: dict) -> bool:
+    """Check if a section contains only placeholder content (no real user content)."""
+    # Filter out lines inside code fences
+    content_lines = []
+    in_code_fence = False
+    for line in section["lines"]:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue  # Skip code block content entirely
+        if stripped and not stripped.startswith("---") and not stripped.startswith("|--"):
+            content_lines.append(line)
+
+    # If the section had code blocks, it has real content
+    if any(line.strip().startswith("```") for line in section["lines"]):
+        return False
+
+    if not content_lines:
+        return True  # Truly empty section
+
+    real_lines = 0
+    for line in content_lines:
+        stripped = line.strip()
+        # Skip HTML comments
+        if stripped.startswith("<!--") or stripped.startswith("-->"):
+            continue
+        # Skip table headers
+        if stripped.startswith("| ") and any(h in stripped for h in ("Date", "Risk", "Issue", "Decision", "Phase", "Status")):
+            if PLACEHOLDER_RE.search(stripped):
+                continue
+        # Check for placeholder patterns
+        has_placeholder = bool(PLACEHOLDER_RE.search(stripped))
+        is_pending_only = bool(PENDING_ONLY_RE.match(stripped))
+        is_template_marker = stripped in ("|", "| |", "---")
+
+        if not has_placeholder and not is_pending_only and not is_template_marker:
+            real_lines += 1
+
+    return real_lines == 0
+
+
+def _find_html_comment_ranges(content: str) -> list[tuple[int, int]]:
+    """Find line ranges that are inside HTML comments (<!-- ... -->)."""
+    lines = content.split("\n")
+    ranges = []
+    in_comment = False
+    start = 0
+    for i, line in enumerate(lines):
+        if "<!--" in line and "-->" not in line:
+            in_comment = True
+            start = i
+        elif "-->" in line and in_comment:
+            ranges.append((start, i))
+            in_comment = False
+        elif "<!--" in line and "-->" in line:
+            ranges.append((i, i))  # Single-line comment
+    return ranges
+
+
+def trim_file(file_path: Path, dry_run: bool) -> dict | None:
+    """Trim unfilled placeholder sections from a markdown file. Returns report or None."""
+    if not file_path.exists():
+        return None
+
+    content = file_path.read_text()
+
+    # Skip files without any placeholders (outside of code fences and HTML comments)
+    # Quick check — refined below
+    if not PLACEHOLDER_RE.search(content):
+        return None
+
+    sections = _parse_sections(content)
+    lines = content.split("\n")
+    comment_ranges = _find_html_comment_ranges(content)
+    lines_to_remove: set[int] = set()
+    removed_sections: list[str] = []
+
+    def line_in_comment(line_num: int) -> bool:
+        return any(start <= line_num <= end for start, end in comment_ranges)
+
+    for section in sections:
+        # Never remove sections inside HTML comments (e.g., session template)
+        if line_in_comment(section["start_line"]):
+            continue
+        if _section_is_placeholder_only(section):
+            # Mark all lines in this section for removal (heading + content)
+            for line_num in range(section["start_line"], section["end_line"]):
+                if not line_in_comment(line_num):
+                    lines_to_remove.add(line_num)
+            removed_sections.append(section["heading"])
+
+    if not lines_to_remove:
+        return None
+
+    # Also remove separator lines (---) immediately before removed sections
+    # and trailing separators
+    new_lines = []
+    for i, line in enumerate(lines):
+        if i in lines_to_remove:
+            continue
+        new_lines.append(line)
+
+    # Clean up consecutive separator lines and trailing separators
+    cleaned: list[str] = []
+    for line in new_lines:
+        if line.strip() == "---" and cleaned and cleaned[-1].strip() == "---":
+            continue  # Skip consecutive separators
+        cleaned.append(line)
+
+    # Remove trailing separator + empty lines
+    while cleaned and cleaned[-1].strip() in ("---", ""):
+        cleaned.pop()
+    cleaned.append("")  # Ensure trailing newline
+
+    new_content = "\n".join(cleaned)
+
+    report = {
+        "file": str(file_path),
+        "removed_sections": removed_sections,
+        "lines_removed": len(lines_to_remove),
+    }
+
+    if not dry_run:
+        file_path.write_text(new_content)
+
+    return report
+
+
+def cmd_trim(args) -> None:
+    dirs = [Path(d) for d in args.dirs] if args.dirs else DEFAULT_DIRS
+    if PROJECTS_WORK.is_dir() and PROJECTS_WORK not in dirs:
+        dirs.append(PROJECTS_WORK)
+
+    projects = discover_projects(dirs)
+    dry_run = args.dry_run
+    trim_files = ["README.md", "workplan.md", "implementation-log.md", "testing-plan.md"]
+    reports = []
+
+    for project_path in projects:
+        for fname in trim_files:
+            report = trim_file(project_path / fname, dry_run)
+            if report:
+                reports.append(report)
+
+    prefix = "[DRY-RUN] " if dry_run else ""
+    print(f"\n{'=' * 70}")
+    print(f"  {prefix}Trim Report")
+    print(f"{'=' * 70}")
+    print(f"  Files trimmed: {len(reports)}")
+    print(f"{'=' * 70}\n")
+
+    for r in reports:
+        rel_path = r["file"].replace(str(Path.home()), "~")
+        print(f"  {rel_path}")
+        print(f"    Removed sections: {', '.join(r['removed_sections'])}")
+        print(f"    Lines removed: {r['lines_removed']}")
+
+    print()
+
+
+# ─── Session Lifecycle ────────────────────────────────────────────────────────
+
+def cmd_session_start(args) -> None:
+    project_path = Path(args.project_path).resolve()
+    pm_path = project_path / ".pm-state.json"
+
+    if not pm_path.exists():
+        print(f"ERROR: No .pm-state.json found at {pm_path}", file=sys.stderr)
+        sys.exit(1)
+
+    data = read_json(pm_path)
+
+    if data.get("version") != "3.0":
+        print(f"WARN: .pm-state.json is not v3.0 (version: {data.get('version')}). Run 'migrate' first.", file=sys.stderr)
+
+    # Auto-close existing session if one is active
+    if data.get("current_session") is not None:
+        _auto_close_session(data)
+
+    timestamp = now_iso()
+    focus = args.focus
+
+    data["current_session"] = {
+        "started": timestamp,
+        "focus": focus,
+        "completed_todos": 0,
+        "commits": 0,
+        "decisions": [],
+    }
+
+    # Update stats
+    stats = data.setdefault("stats", {})
+    stats["total_sessions"] = stats.get("total_sessions", 0) + 1
+    stats["last_activity"] = timestamp
+
+    write_json(pm_path, data)
+
+    # Output env vars for hooks
+    print(f"PM_PROJECT_NAME={project_path.name}")
+    print(f"PM_PROJECT_DIR={project_path}")
+    print(f"PM_SESSION_ACTIVE=true")
+    print(f"PM_TOTAL_SESSIONS={stats['total_sessions']}")
+    print(f"PM_LAST_ACTIVITY={timestamp}")
+    print(f"PM_STATUS={data.get('health', {}).get('status', 'active')}")
+    if focus:
+        print(f"PM_SESSION_FOCUS={focus}")
+
+
+def cmd_session_end(args) -> None:
+    project_path = Path(args.project_path).resolve()
+    pm_path = project_path / ".pm-state.json"
+
+    if not pm_path.exists():
+        print(f"ERROR: No .pm-state.json found at {pm_path}", file=sys.stderr)
+        sys.exit(1)
+
+    data = read_json(pm_path)
+    current = data.get("current_session")
+
+    if current is None:
+        print("WARN: No active session to end.", file=sys.stderr)
+        return
+
+    timestamp = now_iso()
+
+    # Calculate duration
+    started = current.get("started", timestamp)
+    try:
+        start_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        end_dt = datetime.now(timezone.utc)
+        duration = max(0, int((end_dt - start_dt).total_seconds() / 60))
+    except (ValueError, TypeError):
+        duration = 0
+
+    # Build history entry
+    commits = args.commits if args.commits is not None else current.get("commits", 0)
+    todos = args.todos if args.todos is not None else current.get("completed_todos", 0)
+
+    entry = {
+        "date": started,
+        "focus": current.get("focus"),
+        "duration_minutes": duration,
+        "commits": commits,
+        "completed_todos": todos,
+        "summary": args.summary or "Session ended",
+    }
+
+    history = data.setdefault("sessions_history", [])
+    history.append(entry)
+
+    # Update stats
+    stats = data.setdefault("stats", {})
+    stats["total_time_minutes"] = stats.get("total_time_minutes", 0) + duration
+    stats["total_commits"] = stats.get("total_commits", 0) + commits
+    stats["last_activity"] = timestamp
+
+    # Clear session
+    data["current_session"] = None
+
+    write_json(pm_path, data)
+
+    print(f"Session ended: {duration} min | {commits} commits | {todos} todos completed")
+
+
+def _auto_close_session(data: dict) -> None:
+    """Auto-close an orphaned session by appending to history."""
+    current = data.get("current_session")
+    if current is None:
+        return
+
+    started = current.get("started", now_iso())
+    try:
+        start_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        end_dt = datetime.now(timezone.utc)
+        duration = max(0, int((end_dt - start_dt).total_seconds() / 60))
+    except (ValueError, TypeError):
+        duration = 0
+
+    entry = {
+        "date": started,
+        "focus": current.get("focus"),
+        "duration_minutes": duration,
+        "commits": current.get("commits", 0),
+        "completed_todos": current.get("completed_todos", 0),
+        "summary": "[auto-closed] Session was not properly ended",
+    }
+
+    history = data.setdefault("sessions_history", [])
+    history.append(entry)
+
+    stats = data.setdefault("stats", {})
+    stats["total_time_minutes"] = stats.get("total_time_minutes", 0) + duration
+
+    print(f"WARN: Auto-closed previous session (started {started})", file=sys.stderr)
+
+
+# ─── Update Links ─────────────────────────────────────────────────────────────
+
+def cmd_update_links(args) -> None:
+    """Update one or more fields in the links section of .pm-state.json."""
+    project_path = Path(args.project_path).resolve()
+    pm_path = project_path / ".pm-state.json"
+
+    if not pm_path.exists():
+        print(f"ERROR: No .pm-state.json found at {pm_path}", file=sys.stderr)
+        sys.exit(1)
+
+    data = read_json(pm_path)
+    links = data.setdefault("links", {})
+
+    updated = []
+    for field in ("repository", "branch", "ticket", "pr"):
+        value = getattr(args, field, None)
+        if value is not None:
+            if value == "":
+                links[field] = None
+                updated.append(f"{field}: cleared")
+            else:
+                links[field] = value
+                updated.append(f"{field}: {value}")
+
+    if not updated:
+        print("No link fields specified to update.")
+        return
+
+    data.setdefault("stats", {})["last_activity"] = now_iso()
+    write_json(pm_path, data)
+    for u in updated:
+        print(f"  Updated links.{u}")
+
+
+# ─── Update Health ────────────────────────────────────────────────────────────
+
+VALID_STATUSES = {"active", "stale", "blocked", "completed", "archived"}
+
+
+def cmd_update_health(args) -> None:
+    """Update health status, completion percentage, or blockers."""
+    project_path = Path(args.project_path).resolve()
+    pm_path = project_path / ".pm-state.json"
+
+    if not pm_path.exists():
+        print(f"ERROR: No .pm-state.json found at {pm_path}", file=sys.stderr)
+        sys.exit(1)
+
+    data = read_json(pm_path)
+    health = data.setdefault("health", {})
+    stats = data.setdefault("stats", {})
+    updated = []
+
+    if args.status:
+        if args.status not in VALID_STATUSES:
+            print(f"ERROR: Invalid status '{args.status}'. Valid: {VALID_STATUSES}", file=sys.stderr)
+            sys.exit(1)
+        health["status"] = args.status
+        updated.append(f"status: {args.status}")
+
+    if args.completion is not None:
+        stats["completion_percentage"] = max(0, min(100, args.completion))
+        updated.append(f"completion: {args.completion}%")
+
+    if args.blocker:
+        blockers = health.setdefault("blockers", [])
+        blockers.append(args.blocker)
+        updated.append(f"blocker added: {args.blocker}")
+
+    if args.clear_blockers:
+        health["blockers"] = []
+        updated.append("blockers: cleared")
+
+    if not updated:
+        print("No health fields specified to update.")
+        return
+
+    stats["last_activity"] = now_iso()
+    write_json(pm_path, data)
+    for u in updated:
+        print(f"  Updated {u}")
+
+
+# ─── Full ─────────────────────────────────────────────────────────────────────
+
+def cmd_full(args) -> None:
+    print("=== Phase 1: Audit ===")
+    cmd_audit(args)
+    print("=== Phase 2: Scaffold ===")
+    cmd_scaffold(args)
+    print("=== Phase 3: Migrate ===")
+    cmd_migrate(args)
+    print("=== Phase 4: Trim ===")
+    cmd_trim(args)
+
+
+# ─── CLI ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Standardize project folder structure and manage session lifecycle.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # Shared arguments for bulk commands
+    def add_bulk_args(p):
+        p.add_argument("--dirs", nargs="+", help="Project directories to scan (default: ~/projects/)")
+
+    def add_dry_run(p):
+        p.add_argument("--dry-run", action="store_true", help="Show what would change without writing")
+
+    # audit
+    p_audit = subparsers.add_parser("audit", help="Scan projects and report structure compliance")
+    add_bulk_args(p_audit)
+    p_audit.add_argument("--json", dest="json_output", action="store_true", help="Output as JSON")
+    p_audit.set_defaults(func=cmd_audit)
+
+    # scaffold
+    p_scaffold = subparsers.add_parser("scaffold", help="Create missing standard files from templates")
+    add_bulk_args(p_scaffold)
+    add_dry_run(p_scaffold)
+    p_scaffold.add_argument("--only", nargs="+", help="Limit to these project names")
+    p_scaffold.set_defaults(func=cmd_scaffold)
+
+    # migrate
+    p_migrate = subparsers.add_parser("migrate", help="Upgrade .pm-state.json to v3.0 schema")
+    add_bulk_args(p_migrate)
+    add_dry_run(p_migrate)
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    # trim
+    p_trim = subparsers.add_parser("trim", help="Strip unfilled placeholder content from markdown files")
+    add_bulk_args(p_trim)
+    add_dry_run(p_trim)
+    p_trim.set_defaults(func=cmd_trim)
+
+    # full
+    p_full = subparsers.add_parser("full", help="Run audit → scaffold → migrate → trim")
+    add_bulk_args(p_full)
+    add_dry_run(p_full)
+    p_full.add_argument("--json", dest="json_output", action="store_true", default=False)
+    p_full.set_defaults(func=cmd_full)
+
+    # session-start
+    p_start = subparsers.add_parser("session-start", help="Mark a session as active")
+    p_start.add_argument("project_path", help="Absolute path to project directory")
+    p_start.add_argument("--focus", help="Session focus description")
+    p_start.set_defaults(func=cmd_session_start)
+
+    # session-end
+    p_end = subparsers.add_parser("session-end", help="Close an active session")
+    p_end.add_argument("project_path", help="Absolute path to project directory")
+    p_end.add_argument("--summary", help="Session summary")
+    p_end.add_argument("--commits", type=int, help="Number of commits made")
+    p_end.add_argument("--todos", type=int, help="Number of todos completed")
+    p_end.set_defaults(func=cmd_session_end)
+
+    # update-links
+    p_links = subparsers.add_parser("update-links", help="Update links in .pm-state.json")
+    p_links.add_argument("project_path", help="Absolute path to project directory")
+    p_links.add_argument("--repository", help="Repository URL or org/name")
+    p_links.add_argument("--branch", help="Current working branch")
+    p_links.add_argument("--ticket", help="Shortcut ticket URL or sc-XXXXX")
+    p_links.add_argument("--pr", help="Pull request URL")
+    p_links.set_defaults(func=cmd_update_links)
+
+    # update-health
+    p_health = subparsers.add_parser("update-health", help="Update health status and completion")
+    p_health.add_argument("project_path", help="Absolute path to project directory")
+    p_health.add_argument("--status", help="Project status (active|stale|blocked|completed|archived)")
+    p_health.add_argument("--completion", type=int, help="Completion percentage (0-100)")
+    p_health.add_argument("--blocker", help="Add a blocker description")
+    p_health.add_argument("--clear-blockers", action="store_true", help="Clear all blockers")
+    p_health.set_defaults(func=cmd_update_health)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,169 @@
+#!/usr/bin/env -S python3 -I
+"""pm-flow hook dispatcher.
+
+Claude Code sends the hook payload as JSON on stdin; this script acts on
+hook_event_name. A hook must never block or break the user's session, so every
+path exits 0 and failures are counted in errors.jsonl, which the next digest
+shows. Only deterministic work happens here; anything slow belongs in a
+detached worker.
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+# Children we or other hooks spawn (journal runs, auto-title, config-drift review)
+# must not track themselves as PM sessions.
+HEADLESS_VARS = ("PM_HEADLESS", "CLAUDE_AUTO_TITLE_INTERNAL", "CONFIG_DRIFT_REVIEW_CHILD")
+EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+
+
+def headless() -> bool:
+    if any(os.environ.get(v, "") not in ("", "0") for v in HEADLESS_VARS):
+        return True
+    try:
+        return int(os.environ.get("PM_DEPTH") or 0) > 0
+    except ValueError:
+        return False
+
+
+def session_start(data: dict) -> None:
+    from pmflow import digest, errors, journal, resolve, sessions
+
+    sid, cwd = data["session_id"], data.get("cwd") or os.getcwd()
+    sessions.claim(sid, sessions.pid_from_env(), cwd, data.get("transcript_path"))
+    # A failing sweep must not cost this session its digest.
+    try:
+        swept = sessions.sweep(on_swept=journal.enqueue_claim)
+    except Exception as exc:
+        errors.record("SessionStart.sweep", exc)
+        swept = []
+    # Drains jobs left by sessions that ended without a worker run (crash, failed attempt).
+    journal.spawn_worker()
+    res = resolve.resolve(cwd)
+    if not (sessions.get_claim(sid) or {}).get("bound"):
+        sessions.set_candidate(sid, res)
+    text = digest.build(sid, res, swept)
+    if text and data.get("source") == "compact":
+        text += "\nContext was compacted; the PM session continues."
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
+def candidate_project(data: dict):
+    """(claim, project) for this event: the bound project, else a fresh resolution of the cwd.
+
+    Returns (None, None) once the session has ended: an async PostToolUse can land after
+    SessionEnd and must not reopen a PM session nobody will close.
+    """
+    from pmflow import resolve, sessions
+
+    sid, cwd = data["session_id"], data.get("cwd") or os.getcwd()
+    if sessions.is_ended(sid):
+        return None, None
+    claim = sessions.claim(sid, sessions.pid_from_env(), cwd, data.get("transcript_path"))  # also refreshes last_seen
+    if claim.get("bound"):
+        return claim, Path(claim["bound"])
+    res = resolve.resolve(cwd)
+    sessions.set_candidate(sid, res)
+    return sessions.get_claim(sid) or claim, res.project_dir
+
+
+def post_tool_use(data: dict) -> None:
+    from pmflow import events, journal, sessions
+
+    cwd = data.get("cwd") or os.getcwd()
+    tool, tool_input = data.get("tool_name"), data.get("tool_input") or {}
+    if not isinstance(tool_input, dict):
+        return
+
+    if tool == "Bash":
+        found = events.parse_bash(str(tool_input.get("command") or ""), cwd)
+        if not found:
+            return
+        claim, project = candidate_project(data)
+        if project is None:
+            return
+        sid = data["session_id"]
+        for ev in found:
+            if not events.event_matches(ev, claim, project):
+                continue
+            if events.opens(ev.kind):
+                # bind is idempotent and reopens a PM session someone closed under us.
+                sessions.bind(sid, project, f"(auto) {ev.kind} in {Path(project).name}",
+                              on_ended=journal.enqueue_claim)
+            if ev.kind == "commit":
+                sessions.record_commit(sid)
+            elif ev.kind == "pr_create":
+                response = data.get("tool_response")
+                stdout = response.get("stdout", "") if isinstance(response, dict) else ""
+                url = events.pr_url_from(str(stdout), ev.repo_slug)
+                if url:
+                    sessions.set_pr(sid, url)
+        return
+
+    if tool in EDIT_TOOLS:
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if not path:
+            return
+        claim, project = candidate_project(data)
+        if project is None:
+            return
+        if Path(str(path)).resolve().is_relative_to(Path(project).resolve()):
+            sessions.bind(data["session_id"], project, f"(auto) edits in {Path(project).name}",
+                          on_ended=journal.enqueue_claim)
+
+
+def session_end(data: dict) -> None:
+    from pmflow import journal, sessions
+
+    sid = data["session_id"]
+    # Read before detach moves it to claims/done. A claim `pm session-end` already ended still
+    # counts: work done after it must be journaled too (the worker sends only unseen entries).
+    claim = sessions.get_claim(sid, include_done=True)
+    # Queue before detaching: if the hook is cancelled in between, the job still exists. Dated
+    # now, since an ended claim carries the time `pm session-end` ran, not the session's end.
+    queued = bool(claim) and journal.enqueue_claim(claim, ended_at=time.time())
+    sessions.detach(sid)
+    if queued:
+        journal.spawn_worker()  # detached: SessionEnd has a 1.5 s budget
+
+
+HANDLERS = {"SessionStart": session_start, "PostToolUse": post_tool_use, "SessionEnd": session_end}
+
+
+def _record(where: str, exc: BaseException) -> None:
+    try:
+        from pmflow import errors
+
+        errors.record(where, exc)
+    except Exception:
+        pass
+
+
+def main() -> None:
+    if headless():
+        return
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError as exc:
+        _record("stdin", exc)
+        return
+    if not isinstance(data, dict):
+        _record("stdin", TypeError(f"payload is {type(data).__name__}, not an object"))
+        return
+    handler = HANDLERS.get(data.get("hook_event_name"))
+    if handler is None or not isinstance(data.get("session_id"), str) or not data["session_id"]:
+        return
+    try:
+        handler(data)
+    except Exception as exc:  # a hook must never fail the session
+        _record(str(data.get("hook_event_name")), exc)
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)

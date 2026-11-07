@@ -1,0 +1,19 @@
+{
+  "name": "claude-session-ledger",
+  "metadata": {
+    "description": "Marketplace for claude-session-ledger, the pm-flow Claude Code plugin"
+  },
+  "owner": {
+    "name": "mateo-di"
+  },
+  "plugins": [
+    {
+      "name": "pm-flow",
+      "source": "./",
+      "description": "Session ledger and project manager for Claude Code",
+      "author": {
+        "name": "mateo-di"
+      }
+    }
+  ]
+}

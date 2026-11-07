@@ -1,0 +1,28 @@
+{
+  "version": "3.0",
+  "project_id": "{{PROJECT_NAME}}",
+  "bm_project": "{{BM_PROJECT}}",
+  "created": "{{CREATED_DATE}}",
+  "current_session": null,
+  "sessions_history": [],
+  "stats": {
+    "total_sessions": 0,
+    "total_time_minutes": 0,
+    "total_commits": 0,
+    "last_activity": "{{CREATED_DATE}}",
+    "completion_percentage": 0,
+    "goals_completed": 0,
+    "goals_total": 0
+  },
+  "health": {
+    "status": "active",
+    "blockers": []
+  },
+  "links": {
+    "repository": null,
+    "branch": null,
+    "ticket": null,
+    "pr": null
+  },
+  "custom": {}
+}
