@@ -26,6 +26,14 @@ claude plugin install pm-flow@claude-session-ledger
 
 The marketplace is named `claude-session-ledger` and lists one plugin, `pm-flow`. To use the CLI outside Claude Code, put `bin/pm` on your `PATH`.
 
+## Optional: Planning with Files
+
+Install the [Planning with Files (PWF) Claude Code plugin](https://github.com/OthmanAdi/planning-with-files) alongside `pm-flow` to use this integration. Neither plugin needs the other for its normal workflow.
+
+Run `/pm-flow:plan-pm <task>` to start PWF planning with project context from the bundled `pm` CLI. The command adds context only when it can resolve a single PM project from the current directory and read its digest. If context is unavailable or `PWF_PLAN_ROOT` is nonempty, it offers to continue with PWF alone. If the PWF plugin is missing or blocked, the command reports that and stops.
+
+The command does not bind the session, edit plans itself, or save a link between the plan and the PM project. PWF owns plan selection, creation and attestation. Normal `pm-flow` hooks may still observe later edits.
+
 ## Project layout
 
 A project is a directory under one of the project roots that contains a `.pm-state.json` (schema v3.0, created by `pm scaffold`):
