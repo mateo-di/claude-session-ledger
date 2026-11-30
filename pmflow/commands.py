@@ -3,6 +3,7 @@ session-aware forms of session-start / session-end used when CLAUDE_CODE_SESSION
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -62,15 +63,29 @@ def session_end_bound(args, project_path: Path, sid: str) -> bool:
     return True
 
 
+def _tiebreak_hint(res) -> str | None:
+    """The commands that leave exactly one repo default among projects sharing a repository."""
+    if res.reason != "ambiguous repository link":
+        return None
+    if res.defaults:
+        lead, flag, dirs = "several are the repo default; keep one by running this for each other one:", \
+            "--no-repo-default", res.defaults
+    else:
+        lead, flag, dirs = "make one of them the repo default:", "--repo-default", res.ambiguous
+    return "\n".join([lead, *(f"  pm update-links {shlex.quote(str(d))} {flag}" for d in dirs)])
+
+
 def cmd_resolve(args) -> None:
     res = resolve_mod.resolve(args.cwd or os.getcwd())
+    hint, warnings = _tiebreak_hint(res), paths.config_warnings()
     if args.json_output:
         print(json.dumps({
             "project_dir": str(res.project_dir) if res.project_dir else None,
             "reason": res.reason,
             "ambiguous": [str(p) for p in res.ambiguous],
             "repo_root": res.repo_root,
-            "warnings": paths.config_warnings(),
+            **({"hint": hint} if hint else {}),
+            "warnings": warnings,
         }, indent=2))
         return
     print(f"project: {res.project_dir or 'none'}")
@@ -79,7 +94,9 @@ def cmd_resolve(args) -> None:
         print("ambiguous: " + ", ".join(str(p) for p in res.ambiguous))
     if res.repo_root:
         print(f"repo_root: {res.repo_root}")
-    for warning in paths.config_warnings():
+    if hint:
+        print(f"hint: {hint}")
+    for warning in warnings:
         print(f"warning: {warning}")
 
 

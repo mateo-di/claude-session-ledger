@@ -47,7 +47,33 @@ A project is a directory under one of the project roots that contains a `.pm-sta
   testing-plan.md
 ```
 
-A working directory resolves to the nearest ancestor project; failing that, to the single active project whose `links.ticket` contains the ticket id found in the branch name (`sc-12345`-style, five or more digits). Anything else is shown as unresolved and never guessed. Directories named `meta`, `learnings`, `sessions`, `decisions`, `tools`, `test`, `oncall`, `_templates`, `.obsidian` and dot-directories are not projects.
+A working directory resolves by the first of these that finds a project:
+
+1. the nearest ancestor project (an inactive one ends the search);
+2. in a git repository, the single active project whose `links.ticket` contains the ticket id in the branch name (`sc-12345`-style, five or more digits); several end the search as ambiguous;
+3. in a git repository, the active project that links that repository. Several projects linking one repository is normal: the one marked as its default (`links.repo_default`) wins when exactly one is, and otherwise the directory is unresolved. A branch ticket (rule 2) still wins over the default.
+
+Anything else is shown as unresolved and never guessed; `pm resolve` says why. Directories named `meta`, `learnings`, `sessions`, `decisions`, `tools`, `test`, `oncall`, `_templates`, `.obsidian` and dot-directories are not projects.
+
+### Linking a source repository
+
+A linked repository, including every git worktree of it, belongs to the project even though it lives outside the project folder. A link is `links.source` (a local checkout) or `links.repository` (a remote URL, matched against the repository's remotes whatever the protocol).
+
+```
+pm update-links ~/projects/my-project --source ~/code/my-repo
+pm update-links ~/projects/my-project --repository https://git.example.com/team/my-repo
+pm update-links ~/projects/my-project --repo-default       # settle a shared repository
+```
+
+While a shared repository does not have exactly one default, nothing is guessed: the session digest lists the projects, and `pm resolve` also prints the `pm update-links` commands that settle it (`--repo-default` marks a project, `--no-repo-default` removes the mark).
+
+Limits:
+
+- Rules 2 and 3 only find projects directly under a project root; a nested one (`<root>/group/project/`) resolves only from inside its own folder.
+- A `links.source` anywhere inside a repository links the whole repository.
+- `owner/name` shorthand and local paths in `links.repository` are not used to resolve a directory.
+- A host whose HTTPS and SSH URLs have different paths needs `links.source`.
+- A clone that reaches its host through an SSH host alias needs `links.source`, or `links.repository` written with the alias, as the remote has it.
 
 `pm scaffold` fills the standard files from templates. For each file it looks in `~/.claude/templates/` first, so you can override any of them, and falls back to the copies shipped in this repository's `templates/` directory (`pm-state-template.json`, `readme-template.md`, `workplan-template.md`, `implementation-log-template.md`, `testing-plan-template.md`).
 
@@ -84,6 +110,7 @@ The first project root is treated as `personal` and any later root as `work` whe
 ## Privacy and safety
 
 - **Transcript text goes to the model.** The journal worker sends a reduced form of each session transcript to the model named in `PM_FLOW_JOURNAL_MODEL`, after a pattern-based (best-effort) secret redaction: what you typed; the assistant's text replies, each clipped to 1500 characters; one line per tool call (`TOOL <name>: <arg>`) with the first of its command, file path, pattern, URL, query, path or description, clipped to 300 characters; and the options you picked in AskUserQuestion prompts. Tool output (file contents, command results) is not sent. Do not enable the plugin on sessions whose content must not leave your machine.
+- **Linked repositories count.** A session in a linked repository (or a worktree of it) is a project session, so it is journaled, and its transcript text goes to the model, under the same queue rule as any other: one typed prompt if it is bound to the project's PM session, three if the project was only resolved.
 - **Auth.** The child gets `HOME` and `CLAUDE_CONFIG_DIR` so that it can use your Claude login (claude.ai or Console). Its environment is otherwise an allowlist (`PATH`, `USER`, `LOGNAME`, `LANG`/`LC_*`, `XDG_*`, `DBUS_SESSION_BUS_ADDRESS`). It does not receive `ANTHROPIC_API_KEY` or Bedrock/Vertex variables, so setups that authenticate only through those will see journal jobs fail.
 - **Spend.** Each child run is capped by `PM_FLOW_JOURNAL_BUDGET` and total spend per local day by `PM_FLOW_JOURNAL_DAILY_USD`. Jobs over the cap wait; they are not dropped.
 - **No tools.** The child runs with no tools and no MCP servers, in an empty scratch directory, with a 300 s timeout. Its only output is JSON checked against a schema.

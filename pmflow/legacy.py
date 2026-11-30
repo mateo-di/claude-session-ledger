@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pmflow import commands, lifecycle, sessions, state
+from pmflow.gitutil import checkout_root
 from pmflow.lifecycle import now_iso
 from pmflow.paths import SKIP_DIRS, projects_roots
 
@@ -840,11 +841,18 @@ def cmd_update_links(args) -> None:
         print(f"ERROR: No .pm-state.json found at {pm_path}", file=sys.stderr)
         sys.exit(1)
 
+    if args.source:
+        root = checkout_root(os.path.expanduser(args.source))
+        if root is None:
+            print(f"ERROR: --source is not inside a git work tree: {args.source}", file=sys.stderr)
+            sys.exit(1)
+        args.source = root
+
     updated = []
     with state.update(project_path) as data:
         links = data.setdefault("links", {})
 
-        for field in ("repository", "branch", "ticket", "pr"):
+        for field in ("repository", "branch", "ticket", "pr", "source"):
             value = getattr(args, field, None)
             if value is not None:
                 if value == "":
@@ -853,6 +861,10 @@ def cmd_update_links(args) -> None:
                 else:
                     links[field] = value
                     updated.append(f"{field}: {value}")
+
+        if args.repo_default is not None:
+            links["repo_default"] = args.repo_default
+            updated.append(f"repo_default: {json.dumps(args.repo_default)}")
 
         if not updated:
             print("No link fields specified to update.")
@@ -1003,6 +1015,9 @@ def main():
     p_links.add_argument("--branch", help="Current working branch")
     p_links.add_argument("--ticket", help="Shortcut ticket URL or sc-XXXXX")
     p_links.add_argument("--pr", help="Pull request URL")
+    p_links.add_argument("--source", metavar="PATH", help="Local git repo of the project (stored as its main checkout)")
+    p_links.add_argument("--repo-default", action=argparse.BooleanOptionalAction, default=None,
+                         help="Resolve to this project when several link the same repo")
     p_links.set_defaults(func=cmd_update_links)
 
     # update-health
