@@ -92,6 +92,15 @@ class TestGitHelpers(RepoBase):
         self.git(repo, "config", "url.https://real.test/.insteadOf", "alias:")
         self.assertEqual({"alias/org/one", "real.test/org/one", "other.test/org/two"}, gitutil.remote_keys(str(repo)))
 
+    def test_remote_keys_include_a_push_url_as_stored_and_as_rewritten(self):
+        repo = self.repo("repo", origin="https://host.test/org/fetch")
+        self.git(repo, "config", "remote.origin.pushurl", "alias:org/push")
+        self.git(repo, "config", "url.https://real.test/.insteadOf", "alias:")
+        self.assertEqual({"host.test/org/fetch", "alias/org/push", "real.test/org/push"},
+                         gitutil.remote_keys(str(repo)))
+        a = self.link("a", repository="alias:org/push")
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
     def test_remote_keys_without_remotes(self):
         self.assertEqual(set(), gitutil.remote_keys(str(self.repo("repo"))))
 
@@ -697,6 +706,36 @@ class TestScaffoldLink(CliBase):
             self.assertNotIn("Linked", out)
             self.assertEqual(before, (p / ".pm-state.json").read_bytes())
         self.assertTrue((p / "README.md").exists())
+
+    def test_the_printed_update_links_command_works_from_a_bare_repo_worktree(self):
+        origin = self.repo("repo")
+        bare = self.tmp / "bare.git"
+        self.git(origin, "clone", "-q", "--bare", str(origin), str(bare))
+        wt = self.worktree(bare)
+        p = self.project("p")
+        out = self.pm("scaffold", "--only", "p", "--source", "wt").stdout  # relative to the cwd
+        [line] = [line for line in out.splitlines() if "Not linked" in line]
+        command = shlex.split(line.partition("use: ")[2])
+        self.assertEqual(["pm", "update-links", str(p), "--source", str(wt)], command)
+        self.pm(*command[1:], cwd=p)
+        self.assertEqual(str(bare), self.read(p)["links"]["source"])
+
+    def test_a_broken_template_override_costs_only_the_link(self):
+        repo = self.repo("repo")
+        template = self.tmp / ".claude" / "templates" / "pm-state-template.json"
+        template.parent.mkdir(parents=True)
+        for i, content in enumerate(("{", "[]", "null", '{"links": "x"}', '{"links": [1]}')):
+            template.write_text(content)
+            for how, args, cwd in (("source", ["--source", repo], None), ("detected", [], repo)):
+                name = f"{how}{i}"
+                p = self.folder(name)
+                res = self.pm("scaffold", "--only", name, *args, cwd=cwd)
+                [line] = [line.strip() for line in res.stdout.splitlines() if "link" in line.lower()]
+                self.assertTrue(line.startswith("Not linked: "), line)
+                self.assertEqual("", res.stderr)
+                self.assertIn("Created 5 files", res.stdout)
+                self.assertEqual(5, len(self.snapshot(p)), content)
+                self.assertEqual(content, (p / ".pm-state.json").read_text())
 
     def test_dry_run_writes_nothing_and_says_what_it_would_link(self):
         repo = self.repo("repo", origin="https://s3cret@host.test/o/r")

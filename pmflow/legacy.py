@@ -303,8 +303,10 @@ def cmd_scaffold(args) -> None:
             sys.exit(1)
         _refuse_enclosing(path, link["source"], (*projects_roots(), *dirs))
         if (targets[0] / ".pm-state.json").exists():
+            # What was typed, not what gets recorded: a bare repo's git directory is no valid --source.
+            typed = str(Path(path).absolute())
             print(f"  Not linked: {targets[0].name} already has a .pm-state.json; use: "
-                  f"pm update-links {shlex.quote(str(targets[0]))} --source {shlex.quote(link['source'])}")
+                  f"pm update-links {shlex.quote(str(targets[0]))} --source {shlex.quote(typed)}")
     elif len(targets) == 1:
         try:
             cwd = os.getcwd()
@@ -361,8 +363,13 @@ def cmd_scaffold(args) -> None:
 
             if fname == ".pm-state.json" and link:
                 if not dry_run:
-                    with state.update(project_path) as data:
-                        data["links"] = {**(data.get("links") or {}), **link}
+                    try:
+                        with state.update(project_path) as data:
+                            data["links"] = {**(data.get("links") or {}), **link}
+                    except (ValueError, AttributeError, TypeError):  # a user's template override
+                        print(f"  Not linked: {target}, made from {template_name}, is not a JSON object "
+                              f"with an object \"links\"")
+                        continue
                 label = "[DRY-RUN] Would link" if dry_run else "Linked"
                 print(f"  {label}: " + ", ".join(f"{k} {v}" for k, v in link.items()))
 

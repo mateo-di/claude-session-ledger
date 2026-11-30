@@ -77,6 +77,7 @@ Limits:
 - Rules 2 and 3 only find projects directly under a project root; a nested one (`<root>/group/project/`) resolves only from inside its own folder.
 - A `links.source` anywhere inside a repository links the whole repository.
 - `owner/name` shorthand and local paths in `links.repository` are not used to resolve a directory.
+- A `links.repository` with `;` in its path, or `@` after the host (in the path, query or fragment), is not used to resolve a directory.
 - A host whose HTTPS and SSH URLs have different paths needs `links.source`.
 - A clone that reaches its host through an SSH host alias needs `links.source`, or `links.repository` written with the alias, as the remote has it.
 - The repository name in `links.repository` is case-sensitive.

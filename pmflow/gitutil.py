@@ -151,7 +151,7 @@ def public_url(url: str) -> str | None:
 def remote_keys(path: str) -> set[str] | None:
     """Keys of every remote of the repo at `path`, as stored and as `insteadOf` rewrites them;
     None when git could not list them."""
-    stored = _output(path, "config", "--get-regexp", r"^remote\..*\.url$", ok=(0, 1))  # 1: no match
+    stored = _output(path, "config", "--get-regexp", r"^remote\..*\.(push)?url$", ok=(0, 1))  # 1: no match
     rewritten = _output(path, "remote", "-v")  # `name<TAB>url (fetch)`
     if stored is None or rewritten is None:
         return None
