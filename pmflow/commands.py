@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from pmflow import digest, journal, resolve as resolve_mod, sessions, state
+from pmflow import digest, journal, paths, resolve as resolve_mod, sessions, state
 
 
 def session_start_bound(args, project_path: Path, sid: str) -> None:
@@ -70,6 +70,7 @@ def cmd_resolve(args) -> None:
             "reason": res.reason,
             "ambiguous": [str(p) for p in res.ambiguous],
             "repo_root": res.repo_root,
+            "warnings": paths.config_warnings(),
         }, indent=2))
         return
     print(f"project: {res.project_dir or 'none'}")
@@ -78,6 +79,8 @@ def cmd_resolve(args) -> None:
         print("ambiguous: " + ", ".join(str(p) for p in res.ambiguous))
     if res.repo_root:
         print(f"repo_root: {res.repo_root}")
+    for warning in paths.config_warnings():
+        print(f"warning: {warning}")
 
 
 def cmd_digest(args) -> None:

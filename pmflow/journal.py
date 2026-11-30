@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pmflow import errors, gate, journal_prompt, lifecycle, sessions, state, transcript
-from pmflow.paths import data_dir, project_key, projects_roots
+from pmflow.paths import bm_projects, data_dir, project_key, projects_roots
 
 MAX_ATTEMPTS = 2
 MAX_CHUNKS = 5  # model calls per job; the oldest chunks of a longer session are omitted
@@ -29,7 +29,6 @@ DEFAULT_DAILY_USD = 5.0
 NO_LOG = {"focus": "", "decisions": [], "discoveries": [], "action_items": [], "notes": []}
 OMITTED_NOTE = "Early work in this session was omitted: it was too long to journal in full"
 SECTIONS = ("Focus", "Decisions", "Discoveries", "Action items", "Notes")
-DEFAULT_BM_PROJECTS = "personal=main,work=main"
 
 MAX_BULLETS, MAX_ITEMS, MAX_QUOTES = 12, 30, 5
 MAX_BULLET_CHARS, MAX_TEXT_CHARS, MAX_QUOTE_CHARS = 400, 500, 400
@@ -650,12 +649,12 @@ def bm_writes_enabled() -> bool:
 
 
 def bm_project_for(project: Path) -> str | None:
-    """The state file's bm_project label mapped through PM_BM_PROJECTS; None when unmapped."""
+    """The state file's bm_project label mapped through `bm_projects`; None when unmapped."""
     try:
         label = state.read_json(project / state.STATE_NAME).get("bm_project")
     except (OSError, ValueError, AttributeError):
         return None
-    pairs = (p.split("=", 1) for p in os.environ.get("PM_BM_PROJECTS", DEFAULT_BM_PROJECTS).split(",") if "=" in p)
+    pairs = (p.split("=", 1) for p in bm_projects().split(",") if "=" in p)
     return dict((k.strip(), v.strip()) for k, v in pairs).get(label)
 
 
@@ -732,7 +731,7 @@ def correct(wrong: str, right: str, context: str | None, project: Path) -> str:
         return f"Basic Memory writes are off (set PM_FLOW_BM_WRITES=1). Would write {folder}/{title}:\n{content}"
     bm_project = bm_project_for(project)
     if bm_project is None:
-        return "Skipped: the project's bm_project has no mapping in PM_BM_PROJECTS"
+        return "Skipped: the project's bm_project has no mapping in bm_projects (PM_BM_PROJECTS or the plugin option)"
     if note_exists(digest):
         return f"Already recorded: {folder}/{title}"
     _bm_write(bm_project, folder, title, content)

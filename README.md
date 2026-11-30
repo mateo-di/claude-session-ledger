@@ -53,7 +53,18 @@ A working directory resolves to the nearest ancestor project; failing that, to t
 
 ## Configuration
 
-`.claude-plugin/plugin.json` declares four options: `projects_roots`, `bm_projects`, `ticket_adapter` and `ticket_autopost`. The code currently reads its settings from environment variables only, and the two ticket options have no effect yet because ticketing is not implemented. Set the variables below in the environment Claude Code runs in:
+`.claude-plugin/plugin.json` declares four plugin options. `projects_roots` and `bm_projects` are used; `ticket_adapter` and `ticket_autopost` do nothing yet, because ticketing is not implemented.
+
+Each of the two used options comes from the first of these that has a non-empty value:
+
+1. the environment variable `PM_PROJECTS_ROOTS` or `PM_BM_PROJECTS` (a `PM_BM_PROJECTS` that is set but empty maps nothing);
+2. the option as Claude Code hands it to plugin hooks, `CLAUDE_PLUGIN_OPTION_PROJECTS_ROOTS` or `CLAUDE_PLUGIN_OPTION_BM_PROJECTS`;
+3. the saved option, `pluginConfigs["pm-flow@<marketplace>"].options` in the `settings.json` of `CLAUDE_CONFIG_DIR`, else of `~/.claude`. This is how `pm` run from the Bash tool or a terminal sees it;
+4. the default.
+
+In 2 and 3, `projects_roots` is a comma-separated list (the settings file may also hold an array); `~` is expanded and relative entries are ignored. A path that contains a comma needs `PM_PROJECTS_ROOTS`. Values passed with `--settings` or set in managed settings are not visible to `pm` outside hooks. The settings file is only read, and it is ignored when it cannot be read or parsed, has an unexpected shape, or has more than one `pm-flow@<marketplace>` entry; `pm resolve` then prints a `warning:` line.
+
+Environment variables, set in the environment Claude Code runs in:
 
 | Variable | Meaning | Default |
 |---|---|---|

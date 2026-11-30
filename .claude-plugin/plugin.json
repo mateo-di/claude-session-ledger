@@ -9,7 +9,7 @@
     "projects_roots": {
       "type": "string",
       "title": "Project roots",
-      "description": "Directories that contain project folders with a .pm-state.json",
+      "description": "Directories that contain project folders with a .pm-state.json (in the configure dialog, a comma-separated list)",
       "multiple": true,
       "default": ["~/projects", "~/projects-work"]
     },

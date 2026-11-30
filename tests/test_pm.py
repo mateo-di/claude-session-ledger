@@ -16,6 +16,10 @@ sys.path.insert(0, str(ROOT))
 
 from pmflow import state  # noqa: E402
 
+# A developer's real Claude settings must not reach a test, in this process or in a child.
+for _key in [k for k in os.environ if k == "CLAUDE_CONFIG_DIR" or k.startswith("CLAUDE_PLUGIN_OPTION_")]:
+    del os.environ[_key]
+
 # Frozen copy of the pre-plugin scaffold script, the reference the `pm` CLI is compared against.
 ORIGINAL = ROOT / "tests" / "fixtures" / "pm-scaffold-original.py"
 PM = ROOT / "bin" / "pm"

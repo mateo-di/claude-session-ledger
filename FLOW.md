@@ -91,6 +91,8 @@ E21 does not bind the Claude session or change the plan root. PWF selects, creat
 | `PM_PROJECTS_ROOTS` | project roots, separated by `os.pathsep` (`:` on Linux and macOS) | `~/projects` and `~/projects-work` |
 | `PM_FLOW_DATA` | plugin data directory (claims, queue, day ledgers, drafts, cost file) | `$XDG_STATE_HOME/pm-flow`, else `~/.local/state/pm-flow` |
 
+`PM_PROJECTS_ROOTS` and `PM_BM_PROJECTS` override the plugin options `projects_roots` and `bm_projects`. Each option comes from the first source with a non-empty value: that variable (a set but empty `PM_BM_PROJECTS` maps nothing); `CLAUDE_PLUGIN_OPTION_<KEY>`, which Claude Code sets for hook processes only; `pluginConfigs["pm-flow@<marketplace>"].options` in `settings.json` under `CLAUDE_CONFIG_DIR`, else `~/.claude`; the default. In the plugin option and the settings file `projects_roots` is a comma-separated string or an array, `~` is expanded and relative entries are dropped. The settings file is only read; if it is unreadable, invalid, of an unexpected shape or has more than one `pm-flow@` entry it is ignored and `pm resolve` warns (the digest does not).
+
 Day entry in `implementation-log.md`, newest first right after `## Sessions` (the session template comment below it is never touched):
 
 ```
@@ -127,7 +129,7 @@ Queue rule: a Claude session with a transcript and a bound or candidate project 
 | I8 | Resolution is nearest `.pm-state.json` ancestor, then a single active project whose `links.ticket` contains the branch's `sc-\d+`; anything else is unresolved and shown, never guessed |
 | I9 | Workflow transitions come from verified events only (E6, E2, E1); In Development, In Review and Merged are proposed in v1, never applied; Completed needs the user |
 | I10 | Day keys use the local timezone; `.pm-state.json` keeps the v3.0 shape; `migrate`, `scaffold`, `trim`, `full`, `audit` stay byte-for-byte in `pmflow/legacy.py` and are never called from hooks |
-| I11 | Basic Memory routing is `bm_project` mapped through `bm_projects` (default `personal=main,work=main`); an unmapped label means no BM write; every write searches by subject and hash first and edits an existing note over creating one |
+| I11 | Basic Memory routing is `bm_project` mapped through `bm_projects` (sources in §3.3; default `personal=main,work=main`); an unmapped label means no BM write; every write searches by subject and hash first and edits an existing note over creating one |
 | I12 | Oncall incidents resolve as projects but are never journaled and never get a ticket comment |
 
 ## 5. Not yet implemented
