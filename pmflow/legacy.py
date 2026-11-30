@@ -6,13 +6,14 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pmflow import commands, lifecycle, sessions, state
-from pmflow.gitutil import checkout_root
+from pmflow.gitutil import checkout_root, git, public_url
 from pmflow.lifecycle import now_iso
 from pmflow.paths import SKIP_DIRS, projects_roots
 
@@ -232,6 +233,34 @@ def _print_audit_json(audits: list[ProjectAudit]) -> None:
 
 # ─── Scaffold ─────────────────────────────────────────────────────────────────
 
+def _repo_link(path: str) -> dict | None:
+    """The links naming the repo of the work tree at `path`; None outside a work tree."""
+    root = checkout_root(path)
+    if root is None:
+        return None
+    link = {"source": root}
+    remotes = (git(path, "remote") or "").splitlines()
+    name = "origin" if "origin" in remotes else remotes[0] if len(remotes) == 1 else None
+    url = public_url(git(path, "remote", "get-url", name) or "") if name else None
+    if url:
+        link["repository"] = url
+    return link
+
+
+def _detected_link(cwd: str, dirs: list[Path]) -> dict | None:
+    """The repo link of `cwd`, unless that repo overlaps a project root: a repo that holds
+    projects (a versioned home or projects folder) is not any one project's source."""
+    link = _repo_link(cwd)
+    if link is None:
+        return None
+    roots = [Path(os.path.realpath(r)) for r in (*projects_roots(), *dirs)]
+    for tree in (git(cwd, "rev-parse", "--show-toplevel"), link["source"]):
+        real = Path(os.path.realpath(tree))
+        if any(real.is_relative_to(r) or r.is_relative_to(real) for r in roots):
+            return None
+    return link
+
+
 def cmd_scaffold(args) -> None:
     dirs = scan_dirs(args)
 
@@ -241,6 +270,24 @@ def cmd_scaffold(args) -> None:
         projects = [p for p in projects if p.name in only]
     dry_run = args.dry_run
     total_created = 0
+
+    # A repo link belongs to one project, so only a run naming exactly one can record it.
+    targets = [p for p in projects if not (p / "MIGRATED_TO.md").exists()] if only else []
+    source = getattr(args, "source", None)
+    link = None
+    if source is not None:
+        if len(targets) != 1:
+            print("ERROR: --source needs --only matching exactly one project folder", file=sys.stderr)
+            sys.exit(1)
+        link = _repo_link(os.path.expanduser(source))
+        if link is None:
+            print(f"ERROR: --source is not inside a git work tree: {source}", file=sys.stderr)
+            sys.exit(1)
+        if (targets[0] / ".pm-state.json").exists():
+            print(f"  Not linked: {targets[0].name} already has a .pm-state.json; use: "
+                  f"pm update-links {shlex.quote(str(targets[0]))} --source {shlex.quote(link['source'])}")
+    elif len(targets) == 1:
+        link = _detected_link(os.getcwd(), dirs)
 
     for project_path in projects:
         audit = audit_project(project_path)
@@ -288,6 +335,13 @@ def cmd_scaffold(args) -> None:
                 target.write_text(content)
                 print(f"  Created: {target}")
             total_created += 1
+
+            if fname == ".pm-state.json" and link:
+                if not dry_run:
+                    with state.update(project_path) as data:
+                        data["links"] = {**(data.get("links") or {}), **link}
+                label = "[DRY-RUN] Would link" if dry_run else "Linked"
+                print(f"  {label}: " + ", ".join(f"{k} {v}" for k, v in link.items()))
 
     action = "Would create" if dry_run else "Created"
     print(f"\n  {action} {total_created} files across {len(projects)} projects.\n")
@@ -963,6 +1017,8 @@ def main():
     add_bulk_args(p_scaffold)
     add_dry_run(p_scaffold)
     p_scaffold.add_argument("--only", nargs="+", help="Limit to these project names")
+    p_scaffold.add_argument("--source", metavar="PATH",
+                            help="Link the new project (one --only name) to the git repo at PATH")
     p_scaffold.set_defaults(func=cmd_scaffold)
 
     # migrate

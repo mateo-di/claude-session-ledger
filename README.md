@@ -60,10 +60,15 @@ Anything else is shown as unresolved and never guessed; `pm resolve` says why. D
 A linked repository, including every git worktree of it, belongs to the project even though it lives outside the project folder. A link is `links.source` (a local checkout) or `links.repository` (a remote URL, matched against the repository's remotes whatever the protocol).
 
 ```
+mkdir ~/projects/my-project                                # scaffold fills an existing folder
+pm scaffold --only my-project                              # new project, run from inside the repository
+pm scaffold --only my-project --source ~/code/my-repo      # new project, from anywhere
 pm update-links ~/projects/my-project --source ~/code/my-repo
 pm update-links ~/projects/my-project --repository https://git.example.com/team/my-repo
 pm update-links ~/projects/my-project --repo-default       # settle a shared repository
 ```
+
+`pm scaffold` links only a `.pm-state.json` it creates, recording the main checkout and the `origin` URL (or that of the only remote) without credentials. Without `--source` it does so only when `--only` matches one project and the current repository neither contains nor lies inside a project root.
 
 While a shared repository does not have exactly one default, nothing is guessed: the session digest lists the projects, and `pm resolve` also prints the `pm update-links` commands that settle it (`--repo-default` marks a project, `--no-repo-default` removes the mark).
 

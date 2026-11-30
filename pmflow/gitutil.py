@@ -108,6 +108,26 @@ def remote_key(url) -> str | None:
     return "/".join([host, *(s.lower() for s in segments[:-1]), segments[-1]])
 
 
+def public_url(url: str) -> str | None:
+    """`url` without credentials, query or fragment; None unless it is a network URL.
+
+    An `@` past the host means an unencoded password was split apart, so nothing is safe to keep.
+    """
+    url = url.strip()
+    if remote_key(url) is None:
+        return None
+    if "://" not in url:
+        return None if "@" in SCP_LIKE.fullmatch(url).group(3) else re.split(r"[?#]", url)[0]
+    parts = urlsplit(url)
+    if "@" in parts.path + parts.query + parts.fragment:
+        return None
+    userinfo, _, host = parts.netloc.rpartition("@")
+    user = userinfo.partition(":")[0]
+    if user and parts.scheme not in ("http", "https"):
+        host = f"{user}@{host}"
+    return urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
 def remote_keys(path: str) -> set[str]:
     """Keys of every remote of the repo at `path`, as stored and as `insteadOf` rewrites them."""
     stored = git(path, "config", "--get-regexp", r"^remote\..*\.url$") or ""

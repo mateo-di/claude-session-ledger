@@ -87,6 +87,29 @@ class TestGitHelpers(RepoBase):
     def test_remote_keys_without_remotes(self):
         self.assertEqual(set(), gitutil.remote_keys(str(self.repo("repo"))))
 
+    def test_public_url_strips_credentials_query_and_fragment(self):
+        for url, expected in (
+            ("https://user:s3cret@h.test/o/r.git?t=s3cret#s3cret", "https://h.test/o/r.git"),
+            ("https://s3cret@h.test:8443/o/r", "https://h.test:8443/o/r"),
+            ("http://a@s3cret@h.test/o/r", "http://h.test/o/r"),
+            ("ssh://git:s3cret@h.test:22/o/r", "ssh://git@h.test:22/o/r"),
+            ("ssh://:s3cret@h.test/o/r", "ssh://h.test/o/r"),
+            ("git+ssh://git@h.test/o/r", "git+ssh://git@h.test/o/r"),
+            ("git@h.test:o/r.git", "git@h.test:o/r.git"),
+            ("git@h.test:o/r?t=s3cret#x", "git@h.test:o/r"),
+            ("h.test:o/r", "h.test:o/r"),
+        ):
+            self.assertEqual(expected, gitutil.public_url(url), url)
+
+    def test_public_url_refuses_local_and_malformed_urls(self):
+        for url in ("/srv/repo", "file:///srv/repo", "owner/name", "",
+                    # unencoded separators put a credential where the host or path is expected
+                    "https://user:s3/cret@h.test/o/r", "https://s3/cret@h.test/o/r",
+                    "https://user:s3#cret@h.test/o/r", "https://user:123/45@h.test/o/r",
+                    "https://user:123#@h.test/o/r", "https://user:12/34#@h.test/o/r",
+                    "user:s3cret@h.test:o/r", "user:s3/cret@h.test:o/r"):
+            self.assertIsNone(gitutil.public_url(url), url)
+
     def test_checkout_root_is_the_main_checkout(self):
         repo = self.repo("repo")
         (repo / "sub").mkdir()
@@ -451,6 +474,190 @@ class CliBase(RepoBase):
 
     def snapshot(self, d):
         return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+class TestScaffoldLink(CliBase):
+    def scaffolded(self, *args, cwd=None):
+        out = self.pm("scaffold", *args, cwd=cwd).stdout
+        return [line.strip() for line in out.splitlines() if "link" in line.lower()]
+
+    def test_detects_the_repo_of_the_current_directory(self):
+        repo = self.repo("repo", origin="https://user:s3cret@host.test/o/r.git?k=s3cret")
+        wt = self.worktree(repo)
+        (wt / "sub").mkdir()
+        p = self.folder("p")
+        lines = self.scaffolded("--only", "p", cwd=wt / "sub")
+        self.assertEqual([f"Linked: source {repo}, repository https://host.test/o/r.git"], lines)
+        links = self.read(p)["links"]
+        self.assertEqual({"repository": "https://host.test/o/r.git", "source": str(repo), "branch": None,
+                          "ticket": None, "pr": None}, links)
+        self.assertNotIn("s3cret", (p / ".pm-state.json").read_text())
+
+    def test_only_output_difference_is_the_link_line(self):
+        repo = self.repo("repo")
+        p = self.folder("p")
+        plain = self.pm("scaffold", "--only", "p").stdout
+        plain_files = self.snapshot(p)
+        for f in p.iterdir():
+            f.unlink()
+        linked = self.pm("scaffold", "--only", "p", cwd=repo).stdout
+        extra = [line for line in linked.splitlines() if line not in plain.splitlines()]
+        self.assertEqual([f"  Linked: source {repo}"], extra)
+        self.assertEqual(len(plain.splitlines()) + 1, len(linked.splitlines()))
+        expected = json.loads(plain_files[".pm-state.json"])
+        expected["links"]["source"] = str(repo)
+        self.assertEqual(expected, self.read(p))
+        linked_files = self.snapshot(p)
+        del plain_files[".pm-state.json"], linked_files[".pm-state.json"]
+        self.assertEqual(plain_files, linked_files)
+
+    def test_repository_comes_from_origin_or_the_only_remote(self):
+        for name, remotes, expected in (
+            ("origin", {"a": "https://h.test/o/a", "origin": "https://h.test/o/b"}, "https://h.test/o/b"),
+            ("only", {"up": "git@h.test:o/c.git"}, "git@h.test:o/c.git"),
+            ("several", {"a": "https://h.test/o/a", "b": "https://h.test/o/b"}, None),
+            ("local", {"origin": "/srv/git/r.git"}, None),
+            ("none", {}, None),
+        ):
+            repo = self.repo(f"repo-{name}")
+            for remote, url in remotes.items():
+                self.git(repo, "remote", "add", remote, url)
+            p = self.folder(name)
+            self.scaffolded("--only", name, cwd=repo)
+            self.assertEqual((str(repo), expected),
+                             (self.read(p)["links"]["source"], self.read(p)["links"]["repository"]), name)
+
+    def assertNotLinked(self, p):
+        self.assertNotIn("source", self.read(p)["links"])
+        self.assertIsNone(self.read(p)["links"]["repository"])
+
+    def test_no_detection_outside_a_work_tree(self):
+        p = self.folder("p")
+        self.assertEqual([], self.scaffolded("--only", "p"))
+        self.assertNotLinked(p)
+
+    def test_a_repo_containing_the_project_root_is_never_detected(self):
+        self.git(self.tmp, "init", "-q")  # a dotfiles repo at $HOME
+        other = self.folder("elsewhere", root=self.tmp)
+        p = self.folder("p")
+        self.assertEqual([], self.scaffolded("--only", "p", cwd=other))
+        self.assertNotLinked(p)
+
+    def test_a_worktree_of_a_repo_containing_the_project_root_is_never_detected(self):
+        home = self.repo("home")
+        wt = self.worktree(home)
+        root = home / "projects"
+        p = self.folder("p", root=root)
+        with mock.patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(root)}):
+            self.assertEqual([], self.scaffolded("--only", "p", cwd=wt))
+        self.assertNotLinked(p)
+
+    def test_a_versioned_projects_folder_is_never_detected(self):
+        self.git(self.root, "init", "-q")
+        p = self.folder("p")
+        self.assertEqual([], self.scaffolded("--only", "p", cwd=self.root))
+        self.assertEqual([], self.scaffolded("--only", "p", cwd=p))
+        self.assertNotLinked(p)
+
+    def test_a_repo_inside_a_project_root_is_never_detected(self):
+        p = self.folder("p")
+        inner = self.folder("inner")
+        self.git(inner, "init", "-q")
+        self.assertEqual([], self.scaffolded("--only", "p", cwd=inner))
+        self.assertNotLinked(p)
+
+    def test_a_repo_overlapping_any_root_or_scanned_dir_is_never_detected(self):
+        second = self.repo("second")
+        scanned = self.repo("scanned")
+        p = self.folder("p")
+        with mock.patch.dict(os.environ, {"PM_PROJECTS_ROOTS": f"{self.root}{os.pathsep}{second / 'work'}"}):
+            self.assertEqual([], self.scaffolded("--only", "p", cwd=second))
+        self.assertNotLinked(p)
+        q = self.folder("q", root=scanned)
+        self.assertEqual([], self.scaffolded("--dirs", scanned, "--only", "q", cwd=scanned))
+        self.assertNotLinked(q)
+
+    def test_bulk_scaffold_full_and_several_projects_never_detect(self):
+        repo = self.repo("repo")
+        for command in (["scaffold"], ["full"], ["scaffold", "--only", "p", "q"]):
+            p, q = self.root / "p", self.root / "q"
+            for d in (p, q):
+                d.mkdir(exist_ok=True)
+                for f in d.iterdir():
+                    f.unlink()
+            out = self.pm(*command, cwd=repo).stdout
+            self.assertNotIn("Linked", out, command)
+            self.assertNotLinked(p)
+            self.assertNotLinked(q)
+
+    def test_bulk_scaffold_of_a_single_project_never_detects(self):
+        p = self.folder("p")
+        self.pm("scaffold", cwd=self.repo("repo"))
+        self.assertNotLinked(p)
+
+    def test_existing_state_file_is_not_linked(self):
+        p = self.project("p")
+        before = (p / ".pm-state.json").read_bytes()
+        self.assertEqual([], self.scaffolded("--only", "p", cwd=self.repo("repo")))
+        self.assertEqual(before, (p / ".pm-state.json").read_bytes())
+        self.assertTrue((p / "README.md").exists())
+
+    def test_source_stores_the_main_checkout(self):
+        repo = self.repo("repo", origin="git@host.test:o/r.git")
+        wt = self.worktree(repo)
+        p = self.folder("p")
+        lines = self.scaffolded("--only", "p", "--source", "wt")
+        self.assertEqual([f"Linked: source {repo}, repository git@host.test:o/r.git"], lines)
+        self.assertEqual(str(repo), self.read(p)["links"]["source"])
+        self.assertEqual(p, resolve.resolve(str(wt)).project_dir)
+
+    def test_explicit_source_expands_home_and_overrides_the_current_directory(self):
+        repo = self.repo("repo")
+        p = self.folder("p")
+        self.scaffolded("--only", "p", "--source", "~/repo", cwd=self.repo("other"))
+        self.assertEqual(str(repo), self.read(p)["links"]["source"])
+
+    def test_bad_source_creates_nothing(self):
+        repo = self.repo("repo")
+        p, q = self.folder("p"), self.folder("q")
+        moved = self.folder("moved")
+        (moved / "MIGRATED_TO.md").write_text("x\n")
+        plain = self.folder("plain", root=self.tmp)
+        for args in (
+            ["--source", repo],
+            ["--only", "p", "q", "--source", repo],
+            ["--only", "nope", "--source", repo],
+            ["--only", "moved", "--source", repo],
+            ["--only", "p", "--source", plain],
+            ["--only", "p", "--source", self.tmp / "gone"],
+            ["--only", "p", "--source", repo / ".git"],
+            ["--only", "p", "--source", ""],
+        ):
+            for extra in ([], ["--dry-run"]):
+                res = self.pm("scaffold", *args, *extra, cwd=repo, code=None)
+                self.assertNotEqual(0, res.returncode, args)
+                self.assertIn("ERROR", res.stderr, args)
+                self.assertEqual("", res.stdout, args)
+        self.assertEqual(([], []), (list(p.iterdir()), list(q.iterdir())))
+
+    def test_source_with_existing_state_changes_nothing_and_says_how(self):
+        repo = self.repo("repo")
+        p = self.project("p")
+        before = (p / ".pm-state.json").read_bytes()
+        for complete in (False, True):  # the second run finds no file missing
+            out = self.pm("scaffold", "--only", "p", "--source", repo).stdout
+            self.assertIn(f"pm update-links {p} --source {repo}", out, complete)
+            self.assertNotIn("Linked", out)
+            self.assertEqual(before, (p / ".pm-state.json").read_bytes())
+        self.assertTrue((p / "README.md").exists())
+
+    def test_dry_run_writes_nothing_and_says_what_it_would_link(self):
+        repo = self.repo("repo", origin="https://s3cret@host.test/o/r")
+        p = self.folder("p")
+        for args, cwd in ((["--source", repo], None), ([], repo)):
+            lines = self.scaffolded("--only", "p", "--dry-run", *args, cwd=cwd)
+            self.assertEqual([f"[DRY-RUN] Would link: source {repo}, repository https://host.test/o/r"], lines)
+            self.assertEqual([], list(p.iterdir()))
 
 
 class TestUpdateLinks(CliBase):
