@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pmflow import state
-from pmflow.gitutil import common_dir, git, read_common_dir, remote_key, remote_keys
+from pmflow.gitutil import common_dir, git, public_url, read_common_dir, remote_key, remote_keys, run_git
 from pmflow.paths import SKIP_DIRS, data_dir, projects_roots
 
 INACTIVE = {"completed", "complete", "archived"}
@@ -25,9 +25,14 @@ class Resolution:
     defaults: list[Path] = field(default_factory=list)  # of `ambiguous`, those marked repo default
 
 
-def _status(pm_path: Path) -> str | None:
+def _health_status(data: dict) -> str:
+    status = (data.get("health") or {}).get("status")
+    return status if isinstance(status, str) else "active"
+
+
+def _status(pm_path: Path) -> str:
     try:
-        return (state.read_json(pm_path).get("health") or {}).get("status", "active")
+        return _health_status(state.read_json(pm_path))
     except (OSError, ValueError, AttributeError):
         return "active"
 
@@ -37,21 +42,23 @@ def ticket_numbers(value) -> list[str]:
     return TICKET_DIGITS.findall(str(value or ""))
 
 
-def _entry(pm_path: Path, mtime: int) -> dict:
+def _entry(pm_path: Path, mtime: int, previous: dict | None) -> dict:
     try:
         data = state.read_json(pm_path)
         links = data.get("links") or {}
         source, repository = links.get("source"), links.get("repository")
         return {
             "mtime": mtime,
-            "status": (data.get("health") or {}).get("status", "active"),
+            "status": _health_status(data),
             "tickets": ticket_numbers(links.get("ticket")),
             "source": source if isinstance(source, str) else None,
-            "repository": repository if isinstance(repository, str) else None,
+            "repository": public_url(repository) if isinstance(repository, str) else None,
             "repo_default": links.get("repo_default") is True,
         }
     except (OSError, ValueError, AttributeError):
-        return {"mtime": mtime, "status": "active", "tickets": []}
+        # A file broken by a hand edit keeps what it said, or a project sharing its repo would win
+        # meanwhile; the old mtime has it read again next time.
+        return previous or {"mtime": mtime, "status": "active", "tickets": []}
 
 
 def index() -> dict[str, dict]:
@@ -68,6 +75,7 @@ def index() -> dict[str, dict]:
         old = {}
 
     entries: dict[str, dict] = {}
+    seen: set[str] = set()  # realpaths: a symlink must not make one project two
     for root in project_roots:
         if not root.is_dir():
             continue
@@ -79,11 +87,14 @@ def index() -> dict[str, dict]:
                 mtime = pm_path.stat().st_mtime_ns
             except OSError:
                 continue
-            if (child / "MIGRATED_TO.md").exists():
+            real = os.path.realpath(child)
+            if real in seen or (child / "MIGRATED_TO.md").exists():
                 continue
+            seen.add(real)
             cached_entry = old.get(str(child))
             entries[str(child)] = (
-                cached_entry if cached_entry and cached_entry.get("mtime") == mtime else _entry(pm_path, mtime)
+                cached_entry if cached_entry and cached_entry.get("mtime") == mtime
+                else _entry(pm_path, mtime, cached_entry)
             )
 
     if entries != old:
@@ -114,7 +125,8 @@ def projects_for_ticket(ticket: str, active: dict[str, dict] | None = None) -> l
 
 def linking(repo_dir: str, links: dict) -> list:
     """The keys of `links` ({key: a project's links}) that name the repo of the work tree at
-    `repo_dir`: `source` shares its git common dir, or `repository` names one of its remotes."""
+    `repo_dir`: `source` shares its git common dir, or `repository` names one of its remotes.
+    Empty when git cannot tell either: matches of one kind alone could single out a wrong project."""
     sources, repositories = {}, {}
     for key, link in links.items():
         source = link.get("source")
@@ -129,6 +141,8 @@ def linking(repo_dir: str, links: dict) -> list:
 
     mine = common_dir(repo_dir) if sources else None
     remotes = remote_keys(repo_dir) if repositories else set()
+    if (sources and mine is None) or remotes is None:
+        return []
     return [key for key in links if (mine and sources.get(key) == mine) or repositories.get(key) in remotes]
 
 
@@ -149,8 +163,10 @@ def resolve(cwd: str) -> Resolution:
 
     unresolved = "no project"
     if repo_root:
-        branch = git(real, "rev-parse", "--abbrev-ref", "HEAD")
-        ticket = branch_ticket(branch)
+        head = run_git(real, "rev-parse", "--abbrev-ref", "HEAD")
+        if head is None:  # the branch may name a ticket, which would outrank a repo link
+            return Resolution(None, "git did not answer", [], repo_root)
+        ticket = branch_ticket(head.stdout.strip() if head.returncode == 0 else None)
         active = active_projects()
         if ticket:
             matches = projects_for_ticket(ticket, active)

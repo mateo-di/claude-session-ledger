@@ -248,17 +248,34 @@ def _repo_link(path: str) -> dict | None:
 
 
 def _detected_link(cwd: str, dirs: list[Path]) -> dict | None:
-    """The repo link of `cwd`, unless that repo overlaps a project root: a repo that holds
-    projects (a versioned home or projects folder) is not any one project's source."""
+    """The repo link of `cwd`, unless that repo overlaps a project root or holds the home
+    directory: such a repo (a versioned home or projects folder) is not any one project's source."""
     link = _repo_link(cwd)
-    if link is None:
+    top = git(cwd, "rev-parse", "--show-toplevel") if link else None
+    if top is None:
         return None
     roots = [Path(os.path.realpath(r)) for r in (*projects_roots(), *dirs)]
-    for tree in (git(cwd, "rev-parse", "--show-toplevel"), link["source"]):
+    home = Path(os.path.realpath(Path.home()))
+    for tree in (top, link["source"]):
         real = Path(os.path.realpath(tree))
-        if any(real.is_relative_to(r) or r.is_relative_to(real) for r in roots):
+        if home.is_relative_to(real) or any(real.is_relative_to(r) or r.is_relative_to(real) for r in roots):
             return None
     return link
+
+
+def _refuse_enclosing(path: str, source: str, roots) -> None:
+    """Exit when `path` only lies inside a repo that holds the home directory or a project root:
+    linking such a repo has to be asked for by its top folder."""
+    top = git(path, "rev-parse", "--show-toplevel")
+    if top and os.path.realpath(top) == os.path.realpath(path):
+        return
+    held = [Path(os.path.realpath(p)) for p in (Path.home(), *roots)]
+    for tree in filter(None, (top, source)):
+        if any(p.is_relative_to(os.path.realpath(tree)) for p in held):
+            print(f"ERROR: --source {path} is only a folder inside a repository that holds your home "
+                  f"directory or a project root; to link it, pass --source {shlex.quote(tree)}",
+                  file=sys.stderr)
+            sys.exit(1)
 
 
 def cmd_scaffold(args) -> None:
@@ -279,15 +296,21 @@ def cmd_scaffold(args) -> None:
         if len(targets) != 1:
             print("ERROR: --source needs --only matching exactly one project folder", file=sys.stderr)
             sys.exit(1)
-        link = _repo_link(os.path.expanduser(source))
+        path = os.path.expanduser(source)
+        link = _repo_link(path)
         if link is None:
             print(f"ERROR: --source is not inside a git work tree: {source}", file=sys.stderr)
             sys.exit(1)
+        _refuse_enclosing(path, link["source"], (*projects_roots(), *dirs))
         if (targets[0] / ".pm-state.json").exists():
             print(f"  Not linked: {targets[0].name} already has a .pm-state.json; use: "
                   f"pm update-links {shlex.quote(str(targets[0]))} --source {shlex.quote(link['source'])}")
     elif len(targets) == 1:
-        link = _detected_link(os.getcwd(), dirs)
+        try:
+            cwd = os.getcwd()
+        except FileNotFoundError:  # deleted under us: nothing to detect
+            cwd = None
+        link = _detected_link(cwd, dirs) if cwd else None
 
     for project_path in projects:
         audit = audit_project(project_path)
@@ -422,6 +445,7 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
         "branch": old_links.get("branch") or old_related.get("branch"),
         "ticket": old_links.get("ticket") or old_related.get("ticket"),
         "pr": None,
+        **{key: old_links[key] for key in ("source", "repo_default") if key in old_links},
     }
 
     # Handle pr field: simple value → links.pr, complex object → custom.pr
@@ -896,10 +920,12 @@ def cmd_update_links(args) -> None:
         sys.exit(1)
 
     if args.source:
-        root = checkout_root(os.path.expanduser(args.source))
+        path = os.path.expanduser(args.source)
+        root = checkout_root(path)
         if root is None:
             print(f"ERROR: --source is not inside a git work tree: {args.source}", file=sys.stderr)
             sys.exit(1)
+        _refuse_enclosing(path, root, projects_roots())
         args.source = root
 
     updated = []
@@ -1067,11 +1093,13 @@ def main():
     # update-links
     p_links = subparsers.add_parser("update-links", help="Update links in .pm-state.json")
     p_links.add_argument("project_path", help="Absolute path to project directory")
-    p_links.add_argument("--repository", help="Repository URL or org/name")
+    p_links.add_argument("--repository",
+                         help="Repository URL (a network URL also resolves the repo's clones to the project)")
     p_links.add_argument("--branch", help="Current working branch")
     p_links.add_argument("--ticket", help="Shortcut ticket URL or sc-XXXXX")
     p_links.add_argument("--pr", help="Pull request URL")
-    p_links.add_argument("--source", metavar="PATH", help="Local git repo of the project (stored as its main checkout)")
+    p_links.add_argument("--source", metavar="PATH",
+                         help="Local git repo of the project (stored as its main checkout, else its git directory)")
     p_links.add_argument("--repo-default", action=argparse.BooleanOptionalAction, default=None,
                          help="Resolve to this project when several link the same repo")
     p_links.set_defaults(func=cmd_update_links)

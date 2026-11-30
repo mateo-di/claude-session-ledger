@@ -67,10 +67,25 @@ def _plugin_values(key: str):
     yield _saved_options()[0].get(key, "")
 
 
+def _usable_roots(value) -> list[Path]:
+    """The absolute paths in a projects_roots plugin value; a relative root would depend on the cwd."""
+    entries = value.split(",") if isinstance(value, str) else value
+    return [Path(p) for p in (os.path.expanduser(e.strip()) for e in entries if "\0" not in e)
+            if os.path.isabs(p)]
+
+
 def config_warnings() -> list[str]:
-    """Why the settings file was ignored, if it was."""
+    """Why the settings file, or a projects_roots plugin value that was consulted, was ignored."""
     warning = _saved_options()[1]
-    return [warning] if warning else []
+    warnings = [warning] if warning else []
+    if not os.environ.get("PM_PROJECTS_ROOTS"):
+        names = ("CLAUDE_PLUGIN_OPTION_PROJECTS_ROOTS", "the saved plugin option projects_roots")
+        for name, value in zip(names, _plugin_values("projects_roots")):
+            if _usable_roots(value):
+                break
+            if value:
+                warnings.append(f"{name} ignored: no absolute path in it")
+    return warnings
 
 
 def projects_roots() -> list[Path]:
@@ -78,10 +93,7 @@ def projects_roots() -> list[Path]:
     if env:
         return [Path(p).expanduser() for p in env.split(os.pathsep) if p]
     for value in _plugin_values("projects_roots"):
-        entries = value.split(",") if isinstance(value, str) else value
-        # A relative root would depend on the cwd.
-        roots = [Path(p) for p in (os.path.expanduser(e.strip()) for e in entries if "\0" not in e)
-                 if os.path.isabs(p)]
+        roots = _usable_roots(value)
         if roots:
             return roots
     return [Path.home() / "projects", Path.home() / "projects-work"]

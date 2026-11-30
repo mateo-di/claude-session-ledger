@@ -10,9 +10,9 @@ from unittest import mock
 
 from test_hook import HookBase
 from test_hookcore import Base
-from test_pm import dump
+from test_pm import PM, dump
 
-from pmflow import digest, events, gitutil, resolve, sessions
+from pmflow import digest, events, gitutil, legacy, resolve, sessions
 
 
 class RepoBase(Base):
@@ -28,16 +28,24 @@ class RepoBase(Base):
         self.git(repo, "worktree", "add", "-q", str(d), "-b", branch)
         return d
 
-    def git_calls(self, fn):
-        real, calls = gitutil.git, []
+    def processes(self, cwd, reason):
+        """The git commands (after the options every call carries) of one resolution."""
+        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            self.assertEqual(reason, resolve.resolve(str(cwd)).reason)
+        return [call.args[0][call.args[0].index("-C") + 2:] for call in run.call_args_list]
 
-        def spy(cwd, *args):
-            calls.append((cwd, *args))
-            return real(cwd, *args)
+    def failing(self, word, error=None):
+        """git calls with `word` among their arguments time out (or fail as `error` says)."""
+        real = subprocess.run
 
-        with mock.patch.object(gitutil, "git", spy):
-            fn()
-        return calls
+        def run(argv, *args, **kwargs):
+            if word not in argv:
+                return real(argv, *args, **kwargs)
+            if isinstance(error, int):
+                return subprocess.CompletedProcess(argv, error, "", "fatal")
+            raise error or subprocess.TimeoutExpired(argv, 1)
+
+        return mock.patch.object(subprocess, "run", run)
 
 
 class TestGitHelpers(RepoBase):
@@ -94,6 +102,13 @@ class TestGitHelpers(RepoBase):
             ("http://a@s3cret@h.test/o/r", "http://h.test/o/r"),
             ("ssh://git:s3cret@h.test:22/o/r", "ssh://git@h.test:22/o/r"),
             ("ssh://:s3cret@h.test/o/r", "ssh://h.test/o/r"),
+            ("ssh://s3cret@h.test/o/r", "ssh://h.test/o/r"),
+            ("git+ssh://s3cret:x@h.test/o/r", "git+ssh://h.test/o/r"),
+            ("git://s3cret@h.test/o/r", "git://h.test/o/r"),
+            ("https://git@h.test/o/r", "https://h.test/o/r"),
+            ("s3cret@h.test:o/r", "h.test:o/r"),
+            ("a@s3cret@h.test:o/r?x", "h.test:o/r"),
+            ("s3?cr#et@h.test:o/r", "h.test:o/r"),
             ("git+ssh://git@h.test/o/r", "git+ssh://git@h.test/o/r"),
             ("git@h.test:o/r.git", "git@h.test:o/r.git"),
             ("git@h.test:o/r?t=s3cret#x", "git@h.test:o/r"),
@@ -107,7 +122,8 @@ class TestGitHelpers(RepoBase):
                     "https://user:s3/cret@h.test/o/r", "https://s3/cret@h.test/o/r",
                     "https://user:s3#cret@h.test/o/r", "https://user:123/45@h.test/o/r",
                     "https://user:123#@h.test/o/r", "https://user:12/34#@h.test/o/r",
-                    "user:s3cret@h.test:o/r", "user:s3/cret@h.test:o/r"):
+                    "user:s3cret@h.test:o/r", "user:s3/cret@h.test:o/r",
+                    "https://h.test/o/r;token=s3cret", "ssh://git@h.test/o;s3cret/r", "git@h.test:o/r;s3cret"):
             self.assertIsNone(gitutil.public_url(url), url)
 
     def test_checkout_root_is_the_main_checkout(self):
@@ -124,6 +140,39 @@ class TestGitHelpers(RepoBase):
         work.mkdir()
         self.git(work, "init", "-q", f"--separate-git-dir={self.tmp / 'store'}")
         self.assertEqual(str(work), gitutil.checkout_root(str(work)))
+        named = self.tmp / "named"
+        named.mkdir()
+        (self.tmp / "elsewhere").mkdir()
+        self.git(named, "init", "-q", f"--separate-git-dir={self.tmp / 'elsewhere' / '.git'}")
+        self.assertEqual(str(named), gitutil.checkout_root(str(named)))
+
+    def test_checkout_root_without_a_main_checkout_survives_the_worktree(self):
+        origin = self.repo("origin-repo")
+        self.git(origin, "clone", "-q", "--bare", str(origin), str(self.tmp / "bare.git"))
+        separate = self.tmp / "separate"
+        separate.mkdir()
+        self.git(separate, "init", "-q", f"--separate-git-dir={self.tmp / 'store'}")
+        self.git(separate, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+        for name, repo, common in (("b", self.tmp / "bare.git", self.tmp / "bare.git"),
+                                   ("s", separate, self.tmp / "store")):
+            first = self.worktree(repo, f"{name}-one", f"{name}-one")
+            second = self.worktree(repo, f"{name}-two", f"{name}-two")
+            self.assertEqual(str(common), gitutil.checkout_root(str(first)), name)
+            p = self.project(name)
+            self.pm("update-links", p, "--source", first)
+            self.git(repo, "worktree", "remove", str(first))
+            self.assertEqual(p, resolve.resolve(str(second)).project_dir, name)
+
+    def test_checkout_root_in_a_submodule_and_its_worktree(self):
+        library = self.repo("library")
+        repo = self.repo("repo")
+        self.git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "vendor/lib")
+        module = repo / "vendor" / "lib"
+        self.assertEqual(str(module), gitutil.checkout_root(str(module)))
+        wt = self.worktree(module, "module-wt")
+        self.assertEqual(str(repo / ".git" / "modules" / "vendor" / "lib"), gitutil.checkout_root(str(wt)))
+        a = self.link("a", source=gitutil.checkout_root(str(wt)))
+        self.assertEqual(a, resolve.resolve(str(module)).project_dir)
 
 
 class TestReadCommonDir(RepoBase):
@@ -170,7 +219,9 @@ class TestReadCommonDir(RepoBase):
         bare = outer / "nested.git"
         wt = self.tmp / "bare-wt"
         self.git(bare, "worktree", "add", "-q", str(wt), "-b", "feature")
-        self.assertAsGit(bare, bare / "refs", wt)
+        self.assertAsGit(wt)
+        for d in (bare, bare / "refs"):
+            self.assertEqual(str(bare), gitutil.read_common_dir(str(d)), d)
 
     def test_missing_paths_removed_worktrees_and_plain_directories(self):
         repo = self.repo("repo")
@@ -410,23 +461,19 @@ class TestResolveByRepo(RepoBase):
         self.link("a", source=str(repo))
         sources = [self.repo(f"other{i}") for i in range(5)]
 
-        def processes():
-            with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
-                self.assertEqual("repository link", resolve.resolve(str(repo)).reason)
-            return [call.args[0][3:] for call in run.call_args_list]  # after `git -C <dir>`
-
-        one = processes()
+        one = self.processes(repo, "repository link")
         for i, source in enumerate(sources):
             self.link(f"p{i}", source=str(source))
         self.link("gone", source=str(self.tmp / "gone"), repository="o/r")
-        self.assertEqual(one, processes())
+        self.assertEqual(one, self.processes(repo, "repository link"))
         self.assertEqual(1, one.count(["rev-parse", "--git-common-dir"]))  # the cwd's
         self.assertEqual([], [args for args in one if args[0] in ("remote", "config")])
 
     def test_no_repo_links_cost_no_extra_git(self):
         repo = self.repo("repo")
         self.link("a")
-        self.assertEqual([], self.git_calls(lambda: resolve.resolve(str(repo))))
+        self.assertEqual([["rev-parse", "--show-toplevel"], ["rev-parse", "--abbrev-ref", "HEAD"]],
+                         self.processes(repo, "no project"))
 
 
 class TestEventsByRepo(RepoBase):
@@ -735,7 +782,10 @@ class TestTiebreakHint(CliBase):
         repo = self.repo("repo")
         a = self.link("it's a project; $HOME", source=str(repo))
         b = self.link("b", source=str(repo))
-        commands = self.commands(self.both(repo))
+        hint = self.both(repo)
+        self.assertEqual("run ONE of these lines, for the project to keep as the repo default:",
+                         hint.splitlines()[0])
+        commands = self.commands(hint)
         self.assertEqual([["pm", "update-links", str(d), "--repo-default"] for d in (b, a)], commands)
         self.run_command(commands[1])
         self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
@@ -748,6 +798,8 @@ class TestTiebreakHint(CliBase):
         self.link("c", source=str(repo))
         hint = self.both(repo)
         self.assertNotIn(" --repo-default", hint)
+        self.assertEqual("several are the repo default; run the lines for every project except the one to keep:",
+                         hint.splitlines()[0])
         commands = self.commands(hint)
         self.assertEqual([["pm", "update-links", str(d), "--no-repo-default"] for d in (a, b)], commands)
         self.run_command(commands[0])
@@ -762,6 +814,206 @@ class TestTiebreakHint(CliBase):
         self.link("t2", ticket="100001")
         self.assertIsNone(self.both(repo))  # ambiguous branch ticket
         self.assertIsNone(self.both(self.tmp))
+
+
+class TestFailedGit(RepoBase):
+    """A git call that fails must not turn several candidates into one."""
+
+    def shared(self, **branch):
+        repo = self.repo("repo", origin="https://host.test/o/r", **branch)
+        a = self.link("a", source=str(repo))
+        b = self.link("b", repository="https://host.test/o/r")
+        self.assertEqual([a, b], resolve.resolve(str(repo)).ambiguous)
+        return repo, a, b
+
+    def assertNothing(self, repo, reason="no project"):
+        res = resolve.resolve(str(repo))
+        self.assertEqual((None, reason, []), (res.project_dir, res.reason, res.ambiguous))
+
+    def test_a_failed_common_dir_or_remote_listing_matches_nothing(self):
+        repo, _, _ = self.shared()
+        for word in ("--git-common-dir", "config", "remote"):
+            for error in (None, OSError("no git"), 128):
+                with self.subTest(word=word, error=error), self.failing(word, error):
+                    self.assertNothing(repo)
+
+    def test_no_remotes_is_not_a_failure(self):
+        repo = self.repo("repo")
+        a = self.link("a", source=str(repo))
+        self.link("b", repository="https://host.test/o/r")
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
+    def test_an_unanswered_branch_lookup_does_not_fall_through(self):
+        repo = self.repo("repo", branch="sc-100001/x")
+        self.link("linker", source=str(repo))
+        self.link("ticketed", ticket="100001")
+        for error in (None, OSError("no git")):
+            with self.failing("--abbrev-ref", error):
+                self.assertNothing(repo, "git did not answer")
+
+    def test_a_repo_without_commits_still_resolves_by_link(self):
+        repo = self.tmp / "unborn"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        a = self.link("a", source=str(repo))
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
+    def test_a_broken_state_file_keeps_its_cached_links_ticket_and_status(self):
+        repo, a, b = self.shared()
+        done = self.link("done", status="completed", ticket="100009", source=str(repo))
+        resolve.index()
+        good = (b / ".pm-state.json").read_text()
+        for broken in ("{", "[]", '{"links": ["x"]}'):
+            for d in (b, done):
+                (d / ".pm-state.json").write_text(broken)
+            self.assertEqual([a, b], resolve.resolve(str(repo)).ambiguous, broken)
+            self.assertEqual("completed", resolve.index()[str(done)]["status"])
+            self.assertEqual(["100009"], resolve.index()[str(done)]["tickets"])
+        (b / ".pm-state.json").write_text(good.replace("host.test/o/r", "host.test/o/other"))
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
+    def test_a_broken_state_file_never_seen_before_links_nothing(self):
+        repo = self.repo("repo")
+        a = self.link("a", source=str(repo))
+        (self.link("b", source=str(repo)) / ".pm-state.json").write_text("{")
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
+
+class TestHostileLayouts(RepoBase):
+    def test_a_committed_bare_layout_is_not_a_repository(self):
+        clone = self.repo("clone")
+        fake = clone / "fake"
+        for d in (fake / "objects", fake / "refs"):
+            d.mkdir(parents=True)
+        (fake / "HEAD").write_text("ref: refs/heads/main\n")
+        (fake / "config").write_text('[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n'
+                                     '[remote "origin"]\n\turl = https://host.test/o/r\n')
+        a = self.link("a", repository="https://host.test/o/r")
+        res = resolve.resolve(str(fake))
+        self.assertEqual((None, None), (res.project_dir, res.repo_root))
+        self.assertFalse(events.event_matches(events.Event("commit", str(fake)), {}, a))
+
+
+class TestOneProjectTwoPaths(RepoBase):
+    def test_a_symlinked_root_or_project_folder_counts_once(self):
+        repo = self.repo("repo", branch="sc-100001/x")
+        a = self.link("a", source=str(repo))
+        (self.root / "b-alias").symlink_to(a)
+        (self.tmp / "root-alias").symlink_to(self.root)
+        os.environ["PM_PROJECTS_ROOTS"] = f"{self.root}{os.pathsep}{self.tmp / 'root-alias'}"
+        self.assertEqual([str(a)], list(resolve.index()))
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+
+
+class TestOddStateFiles(RepoBase):
+    def test_a_non_string_status_counts_as_active(self):
+        repo = self.repo("repo")
+        a = self.link("a", source=str(repo))
+        for status in (["completed"], {"a": 1}, 5, None):
+            data = self.read(a)
+            data["health"]["status"] = status
+            dump(a / ".pm-state.json", data)
+            self.assertEqual(a, resolve.resolve(str(repo)).project_dir, status)
+            self.assertEqual(a, resolve.resolve(str(a)).project_dir, status)
+
+    def test_the_index_cache_holds_no_credential(self):
+        repo = self.repo("repo", origin="https://host.test/o/r")
+        url = "https://user:s3cret@host.test/o/r?k=s3cret"
+        a = self.link("a", repository=url)
+        self.assertEqual(a, resolve.resolve(str(repo)).project_dir)
+        self.assertNotIn("s3cret", (self.data / "index.json").read_text())
+        self.pm("update-links", a, "--repository", url)
+        self.assertEqual(url, self.read(a)["links"]["repository"])
+
+
+class TestHostileCwd(CliBase):
+    def test_scaffold_from_a_deleted_directory(self):
+        p = self.folder("p")
+        gone = self.folder("gone", root=self.tmp)
+
+        def vanish():
+            os.chdir(gone)
+            os.rmdir(gone)
+
+        res = subprocess.run([str(PM), "scaffold", "--only", "p"], preexec_fn=vanish, env=os.environ,
+                             capture_output=True, text=True)
+        self.assertEqual((0, ""), (res.returncode, res.stderr))
+        self.assertNotIn("source", self.read(p)["links"])
+
+    def test_detection_tolerates_a_failed_second_git_call(self):
+        repo = self.repo("repo")
+        with mock.patch.object(legacy, "git", lambda cwd, *args: None):
+            self.assertIsNone(legacy._detected_link(str(repo), [self.root]))
+
+
+class TestEnclosingRepo(CliBase):
+    """A folder that is no repo itself must not silently link a home or projects-holding repo."""
+
+    def test_a_repo_holding_the_home_directory_is_never_detected(self):
+        for name, home in (("equal", "equal"), ("above", "above/user")):
+            repo = self.repo(name)
+            (self.tmp / home).mkdir(exist_ok=True)
+            p = self.folder(name)
+            with mock.patch.dict(os.environ, {"HOME": str(self.tmp / home)}):
+                self.pm("scaffold", "--only", name, cwd=repo)
+            self.assertNotIn("source", self.read(p)["links"], name)
+
+    def refused(self, path, enclosing):
+        p, q = self.folder("p"), self.project("q")
+        before = self.snapshot(q)
+        for args in (["scaffold", "--only", "p"], ["scaffold", "--only", "p", "--dry-run"], ["update-links", q]):
+            res = self.pm(*args, "--source", path, code=None)
+            self.assertEqual((1, ""), (res.returncode, res.stdout), args)
+            self.assertIn("ERROR", res.stderr)
+            self.assertIn(f"--source {enclosing}", res.stderr)
+        self.assertEqual(([], before), (list(p.iterdir()), self.snapshot(q)))
+        return p, q
+
+    def accepted(self, p, q, path, root):
+        self.pm("scaffold", "--only", "p", "--source", path)
+        self.pm("update-links", q, "--source", path)
+        self.assertEqual([str(root)] * 2, [self.read(d)["links"]["source"] for d in (p, q)])
+
+    def test_explicit_source_inside_a_home_repo(self):
+        home = self.repo("home")
+        (home / "sub").mkdir()
+        wt = self.worktree(home)
+        (wt / "sub").mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            p, q = self.refused(home / "sub", home)
+            for d in (p, q):
+                shutil.rmtree(d)
+            p, q = self.refused(wt / "sub", home)
+            self.accepted(p, q, wt, home)
+            self.assertEqual([p, q], resolve.resolve(str(home / "sub")).ambiguous)  # matching is unguarded
+
+    def test_explicit_source_inside_a_repo_holding_a_project_root(self):
+        holder = self.repo("holder")
+        (holder / "sub").mkdir()
+        self.root = holder / "projects"
+        self.root.mkdir()
+        with mock.patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(self.root)}):
+            p, q = self.refused(holder / "sub", holder)
+            self.accepted(p, q, holder, holder)
+
+    def test_explicit_source_in_an_ordinary_subfolder(self):
+        repo = self.repo("repo")
+        (repo / "sub").mkdir()
+        self.accepted(self.folder("p"), self.project("q"), repo / "sub", repo)
+
+
+class TestMigrateKeepsLinks(CliBase):
+    def migrated(self, name, links):
+        d = self.folder(name)
+        dump(d / ".pm-state.json", {"version": "2.0", "project_id": name, "links": links})
+        self.pm("migrate")
+        return self.read(d)["links"]
+
+    def test_source_and_repo_default_survive(self):
+        self.assertEqual({"repository": None, "branch": None, "ticket": None, "pr": None,
+                          "source": "~/repo", "repo_default": False},
+                         self.migrated("a", {"source": "~/repo", "repo_default": False}))
+        self.assertEqual({"repository", "branch", "ticket", "pr"}, set(self.migrated("b", {})))
 
 
 class TestHookInAWorktree(HookBase, RepoBase):

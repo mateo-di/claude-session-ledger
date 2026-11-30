@@ -68,10 +68,11 @@ def _tiebreak_hint(res) -> str | None:
     if res.reason != "ambiguous repository link":
         return None
     if res.defaults:
-        lead, flag, dirs = "several are the repo default; keep one by running this for each other one:", \
-            "--no-repo-default", res.defaults
+        lead = "several are the repo default; run the lines for every project except the one to keep:"
+        flag, dirs = "--no-repo-default", res.defaults
     else:
-        lead, flag, dirs = "make one of them the repo default:", "--repo-default", res.ambiguous
+        lead = "run ONE of these lines, for the project to keep as the repo default:"
+        flag, dirs = "--repo-default", res.ambiguous
     return "\n".join([lead, *(f"  pm update-links {shlex.quote(str(d))} {flag}" for d in dirs)])
 
 

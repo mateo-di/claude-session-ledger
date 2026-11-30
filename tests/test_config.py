@@ -74,6 +74,32 @@ class TestProjectsRoots(ConfigBase):
         self.save(projects_roots="/saved")
         self.assertEqual([Path("/saved")], paths.projects_roots())
 
+    def test_a_value_without_an_absolute_path_is_reported(self):
+        self.save(projects_roots="relative-s3cret")
+        [warning] = paths.config_warnings()
+        self.assertIn("projects_roots", warning)
+        self.assertNotIn("s3cret", warning)
+        os.environ[OPTION_ROOTS] = "other-s3cret"
+        both = paths.config_warnings()
+        self.assertEqual(2, len(both))
+        self.assertIn(OPTION_ROOTS, both[0])
+        self.assertNotIn("s3cret", "".join(both))
+        text = self.pm("resolve").stdout
+        self.assertEqual([f"warning: {w}" for w in both],
+                         [line for line in text.splitlines() if line.startswith("warning: ")])
+        self.assertEqual(both, json.loads(self.pm("resolve", "--json").stdout)["warnings"])
+
+    def test_no_report_for_empty_unused_or_overridden_values(self):
+        for value in ("", [], "/saved", ["relative", "/saved"]):
+            self.save(projects_roots=value)
+            self.assertEqual([], paths.config_warnings(), value)
+        self.save(projects_roots="relative")
+        os.environ[OPTION_ROOTS] = "/option"
+        self.assertEqual([], paths.config_warnings())
+        os.environ[OPTION_ROOTS] = "relative"
+        os.environ["PM_PROJECTS_ROOTS"] = "/env"
+        self.assertEqual([], paths.config_warnings())
+
     def test_claude_config_dir(self):
         self.save(projects_roots="/in-home")
         other = self.tmp / "config"

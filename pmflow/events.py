@@ -248,6 +248,7 @@ def event_matches(event: Event, claim: dict, project_dir: Path) -> bool:
             return True
 
     links = _links(project_dir)
+    # The claim's repo goes in as one more project's source, so that its worktrees count too.
     if toplevel and resolve.linking(toplevel, {"claim": {"source": claim_root}, project_dir: links}):
         return True
     linked = links.get("repository")

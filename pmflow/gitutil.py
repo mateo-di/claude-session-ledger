@@ -11,17 +11,28 @@ NETWORK_SCHEMES = {"https", "http", "ssh", "git", "git+ssh"}
 SCP_LIKE = re.compile(r"([^/:]+@)?(\[[^/\]]+\]|[^/:@\[\]]+):(?!:)(.*)")
 
 
-def git(cwd: str, *args: str) -> str | None:
-    """Stripped stdout of `git -C cwd ...`, or None on failure, timeout or empty output."""
+def run_git(cwd: str, *args: str) -> subprocess.CompletedProcess | None:
+    """The finished `git -C cwd ...`; None when it times out or cannot run."""
     try:
-        p = subprocess.run(
-            ["git", "-C", cwd, *args], capture_output=True, text=True, errors="replace", timeout=1,
+        return subprocess.run(
+            # A cloned tree can carry the files of a bare repository: never take one found by search.
+            ["git", "-c", "safe.bareRepository=explicit", "-C", cwd, *args],
+            capture_output=True, text=True, errors="replace", timeout=1,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    out = p.stdout.strip()
-    return out if p.returncode == 0 and out else None
+
+
+def _output(cwd: str, *args: str, ok=(0,)) -> str | None:
+    """Stripped stdout, possibly empty, of a git call that exits with a code in `ok`; else None."""
+    p = run_git(cwd, *args)
+    return p.stdout.strip() if p and p.returncode in ok else None
+
+
+def git(cwd: str, *args: str) -> str | None:
+    """Stripped stdout of `git -C cwd ...`, or None on failure, timeout or empty output."""
+    return _output(cwd, *args) or None
 
 
 def common_dir(path: str) -> str | None:
@@ -74,13 +85,17 @@ def read_common_dir(path: str) -> str | None:
 
 
 def checkout_root(path: str) -> str | None:
-    """The main checkout of the work tree holding `path` (removing a linked worktree does not
-    remove it); the work tree itself when the git directory lives elsewhere."""
+    """What to record for the repo of the work tree holding `path`: a path that removing a linked
+    worktree leaves in place. That is the main checkout, or the common git directory when it is not
+    named `.git` (a bare repo or a separate git directory); outside a linked worktree, the work
+    tree itself."""
     top = git(path, "rev-parse", "--show-toplevel") if os.path.isdir(path) else None
     if not top:
         return None
-    common = common_dir(path)
-    return os.path.dirname(common) if common and os.path.basename(common) == ".git" else top
+    common, own = common_dir(path), git(path, "rev-parse", "--git-dir")
+    if not common or not own or os.path.realpath(os.path.join(path, own)) == common:
+        return top
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else common
 
 
 def remote_key(url) -> str | None:
@@ -109,29 +124,37 @@ def remote_key(url) -> str | None:
 
 
 def public_url(url: str) -> str | None:
-    """`url` without credentials, query or fragment; None unless it is a network URL.
+    """`url` without credentials, query or fragment; None unless it is a network URL. The only
+    user kept is the conventional `git` of SSH forms.
 
-    An `@` past the host means an unencoded password was split apart, so nothing is safe to keep.
+    An `@` past the host means an unencoded password was split apart, so nothing is safe to keep;
+    nor is a path with `;`, which can introduce parameters.
     """
     url = url.strip()
     if remote_key(url) is None:
         return None
     if "://" not in url:
-        return None if "@" in SCP_LIKE.fullmatch(url).group(3) else re.split(r"[?#]", url)[0]
+        user, path = SCP_LIKE.fullmatch(url).group(1, 3)
+        if "@" in path or ";" in path:
+            return None
+        rest = re.split(r"[?#]", url.removeprefix(user or ""))[0]  # a user may hold `?` or `#`
+        return f"git@{rest}" if user == "git@" else rest
     parts = urlsplit(url)
-    if "@" in parts.path + parts.query + parts.fragment:
+    if "@" in parts.path + parts.query + parts.fragment or ";" in parts.path:
         return None
     userinfo, _, host = parts.netloc.rpartition("@")
-    user = userinfo.partition(":")[0]
-    if user and parts.scheme not in ("http", "https"):
-        host = f"{user}@{host}"
+    if userinfo.partition(":")[0] == "git" and parts.scheme in ("ssh", "git+ssh"):
+        host = f"git@{host}"
     return urlunsplit((parts.scheme, host, parts.path, "", ""))
 
 
-def remote_keys(path: str) -> set[str]:
-    """Keys of every remote of the repo at `path`, as stored and as `insteadOf` rewrites them."""
-    stored = git(path, "config", "--get-regexp", r"^remote\..*\.url$") or ""
+def remote_keys(path: str) -> set[str] | None:
+    """Keys of every remote of the repo at `path`, as stored and as `insteadOf` rewrites them;
+    None when git could not list them."""
+    stored = _output(path, "config", "--get-regexp", r"^remote\..*\.url$", ok=(0, 1))  # 1: no match
+    rewritten = _output(path, "remote", "-v")  # `name<TAB>url (fetch)`
+    if stored is None or rewritten is None:
+        return None
     urls = [line.partition(" ")[2] for line in stored.splitlines()]
-    rewritten = git(path, "remote", "-v") or ""  # `name<TAB>url (fetch)`
     urls += [line.partition("\t")[2].rsplit(" (", 1)[0] for line in rewritten.splitlines()]
     return {key for key in map(remote_key, urls) if key}
