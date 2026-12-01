@@ -223,7 +223,8 @@ def _belongs_to_other_project(toplevel: str | None, project_dir: Path) -> bool:
 
 
 def event_matches(event: Event, claim: dict, project_dir: Path) -> bool:
-    """Is the event's repository this session's repository or the project's linked one?"""
+    """Is the event's repository (or a worktree of it) this session's repository or the
+    project's linked one?"""
     project_dir = Path(os.path.realpath(project_dir))
     toplevel = git(event.repo_dir, "rev-parse", "--show-toplevel") if event.repo_dir else None
     if not event.repo_slug and _belongs_to_other_project(toplevel, project_dir):
@@ -246,7 +247,11 @@ def event_matches(event: Event, claim: dict, project_dir: Path) -> bool:
         if _origin_slug(claim_root) in event_slugs:
             return True
 
-    linked = _links(project_dir).get("repository")
+    links = _links(project_dir)
+    # The claim's repo goes in as one more project's source, so that its worktrees count too.
+    if toplevel and resolve.linking(toplevel, {"claim": {"source": claim_root}, project_dir: links}):
+        return True
+    linked = links.get("repository")
     if isinstance(linked, str) and linked:
         if linked.startswith(("/", "~")):
             return bool(toplevel) and os.path.realpath(toplevel) == os.path.realpath(os.path.expanduser(linked))

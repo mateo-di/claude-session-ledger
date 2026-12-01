@@ -75,6 +75,13 @@ class Base(unittest.TestCase):
         subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=os.environ)
 
     # processes
+    def pm(self, *args, cwd=None, code=0):
+        p = subprocess.run([str(PM), *map(str, args)], cwd=cwd or self.tmp, env=os.environ,
+                           capture_output=True, text=True)
+        if code is not None:
+            self.assertEqual(code, p.returncode, p.stdout + p.stderr)
+        return p
+
     def fake_claude(self):
         p = subprocess.Popen(["claude", "60"], executable=SLEEP)
         self.procs.append(p)
