@@ -241,8 +241,10 @@ class TestEventsReview(Base):
 
     def test_wrapper_words_are_skipped(self):
         for cmd in ("env git commit -m x", "time git commit -m x", "env A=1 git commit -m x",
-                    "if true; then git commit -m x; fi", "for i in 1; do git commit -m x; done"):
+                    "if true; then git commit -m x; fi", "for i in 1; do git commit -m x; done",
+                    "rtk git commit -m x", "A=1 rtk git commit -m x"):
             self.assertEqual([("commit", "/work/repo")], self.kinds(cmd), cmd)
+        self.assertEqual([("pr_create", "/work/repo")], self.kinds("rtk gh pr create --draft"))
 
     def test_pr_url_from(self):
         out = "see https://github.com/a/b/pull/1 and then\nhttps://github.com/o/r/pull/12\n"
