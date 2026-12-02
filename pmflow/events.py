@@ -14,7 +14,7 @@ ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 GH_VALUE_OPTS = {"-b", "--body", "-F", "--body-file", "-t", "--subject",
                  "--match-head-commit", "--author-email", "-R", "--repo"}
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)")
-WRAPPERS = {"env", "time", "then", "do"}
+WRAPPERS = {"env", "time", "then", "do", "rtk"}  # rtk: a PreToolUse hook may prefix commands with it
 OPENERS = {"commit", "push", "pr_create"}
 HEREDOC = re.compile(r"<<-?")
 
