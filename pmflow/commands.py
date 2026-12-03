@@ -7,7 +7,8 @@ import shlex
 import sys
 from pathlib import Path
 
-from pmflow import digest, journal, paths, resolve as resolve_mod, sessions, state
+from pmflow import digest, journal, paths, sessions, state
+from pmflow import resolve as resolve_mod
 
 
 def session_start_bound(args, project_path: Path, sid: str) -> None:
@@ -182,6 +183,10 @@ def cmd_supersede(args) -> None:
 
 
 def register(subparsers) -> None:
+    from pmflow import task_cli
+
+    task_cli.register(subparsers)
+
     p = subparsers.add_parser("resolve", help="Show which project a directory belongs to")
     p.add_argument("cwd", nargs="?", help="Directory (default: current)")
     p.add_argument("--json", dest="json_output", action="store_true", help="Output as JSON")

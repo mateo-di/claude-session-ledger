@@ -1,0 +1,696 @@
+"""Durable projection of the task outbox to its authorized GitHub Project."""
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Callable
+from datetime import date
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from pmflow.github_projects import (
+    Board,
+    BoardConfig,
+    ConcurrentEdit,
+    ConfigurationError,
+    GitHubProjects,
+    Item,
+    ItemUnavailable,
+    MutationUncertain,
+    ReadError,
+)
+from pmflow.task_policy import TaskPolicy
+from pmflow.task_store import STATES, TaskError, TaskStore
+
+_STATE_NAMES = dict(zip(
+    STATES, ("Pendiente", "En curso", "En revisión", "Bloqueada", "Pausada", "Terminada"), strict=True,
+))
+# Write dependent values and clears before state, and state before publication.
+_FIELDS = (
+    "task_key", "next_step", "blocker", "unblock", "pause_reason", "evidence",
+    "started_on", "progressed_on", "followup_on", "pause_review_on", "closed_on", "state",
+)
+_DATES = ("started_on", "progressed_on", "followup_on", "pause_review_on", "closed_on")
+_INCOMPLETE = "Incompleta"
+_CONFIRMED = "Confirmada"
+_CREATE = ("create_draft", "link_issue")
+_AUDIT_PAGE_SIZE = 20
+
+_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS task_deliveries (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id), destination TEXT NOT NULL,
+        board_signature TEXT, item_id TEXT, content_id TEXT, content_type TEXT,
+        verified TEXT NOT NULL DEFAULT '{}', confirmed TEXT, observed TEXT,
+        attempt_id TEXT REFERENCES task_delivery_attempts(id),
+        generation INTEGER NOT NULL DEFAULT 0, detail TEXT, conflict TEXT,
+        UNIQUE(destination, item_id), UNIQUE(destination, content_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS task_delivery_attempts (
+        id TEXT PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES task_outbox(id),
+        task_id TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+        generation INTEGER NOT NULL, step TEXT NOT NULL, anchor TEXT,
+        base TEXT NOT NULL, expected TEXT NOT NULL, observed TEXT, response_item_id TEXT, late_response TEXT,
+        result TEXT NOT NULL DEFAULT 'in_flight', UNIQUE(task_id, generation)
+    )""",
+)
+
+
+class _Superseded(Exception):
+    """A durable intent did not dispatch because its local revision changed."""
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _board_config(policy: TaskPolicy) -> BoardConfig:
+    try:
+        section = policy.github
+        if not isinstance(section, dict) or set(section) - {
+            "login", "owner", "number", "project_id", "pin_cwd", "field_ids",
+        }:
+            raise ValueError
+        login, owner, project = (section[key] for key in ("login", "owner", "project_id"))
+        if not all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", value)
+                   for value in (login, owner)) or not isinstance(project, str) or not project.strip():
+            raise ValueError
+        number = section["number"]
+        if type(number) is not int or not 1 <= number <= 2**31 - 1:
+            raise ValueError
+        pin = Path(section["pin_cwd"]).expanduser()
+        if not pin.is_absolute():
+            raise ValueError
+        pin = pin.resolve(strict=True)
+        if not pin.is_dir() or any(pin.is_relative_to(root) for root in policy.excluded_roots):
+            raise ValueError
+        expected_url = f"https://github.com/users/{owner}/projects/{number}"
+        if policy.board_url and policy.board_url.removesuffix("/").casefold() != expected_url.casefold():
+            raise ValueError
+        fields = section.get("field_ids")
+        if fields is not None and (
+            not isinstance(fields, dict)
+            or set(fields) != {*_FIELDS, "publication"}
+            or not all(isinstance(value, str) and value for value in fields.values())
+            or len(set(fields.values())) != len(fields)
+        ):
+            raise ValueError
+        return BoardConfig(login, owner, number, project, pin, fields)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        raise TaskError("github_config", "Configure the pinned GitHub Project in tasks.toml.") from None
+
+
+def _signature(config: BoardConfig, board: Board) -> str:
+    # Include inferred field IDs and options so a changed board cannot reinterpret a pending step.
+    value = [
+        config.login.casefold(), config.owner.casefold(), config.number, config.project_id, str(config.pin_cwd),
+        board.id, board.url,
+        {key: [field.id, field.data_type, dict(field.options)] for key, field in board.fields.items()},
+    ]
+    return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, BoardConfig]:
+    policy = TaskPolicy.load()
+    context = policy.authorize_queued_task(dict(operation))
+    try:
+        payload = json.loads(operation["payload"])
+        if not isinstance(payload, dict):
+            raise TypeError
+        key = payload["task_key"]
+        if (
+            (payload["id"], payload["revision"], payload["destination"])
+            != (operation["task_id"], operation["revision"], operation["destination"])
+            or type(payload["revision"]) is not int
+            or str(UUID(payload["id"])) != payload["id"]
+            or key != operation["task_key"]
+            or not re.fullmatch(r"PM-[1-9][0-9]*", key)
+            or payload["state"] not in _STATE_NAMES
+            or not payload["title"]
+            or (payload["state"] != "done" and not payload["next_step"])
+            or (payload["state"] == "blocked" and not (payload["blocker"] and payload["unblock"]))
+            or (payload["state"] == "paused" and not payload["pause_reason"])
+            or (payload["state"] in ("in_review", "done") and not payload["evidence"])
+        ):
+            raise ValueError
+        if any(
+            payload[field] is not None and date.fromisoformat(payload[field]).isoformat() != payload[field]
+            for field in _DATES
+        ):
+            raise ValueError
+        if payload["issue_url"] is not None:
+            payload["issue_url"] = policy.issue_url(payload["issue_url"], context)
+        policy.validate_snapshot(payload)
+    except (KeyError, TypeError, ValueError):
+        raise TaskError("invalid_payload", "Queued task has an invalid projection.") from None
+    return policy, payload, _board_config(policy)
+
+
+def _projection(payload: dict) -> dict[str, str]:
+    fields = {name: payload.get(name) for name in _FIELDS if payload.get(name)}
+    fields["state"] = _STATE_NAMES[payload["state"]]
+    fields["publication"] = _CONFIRMED
+    return fields
+
+
+def _field_step(current: dict[str, str], desired: dict[str, str]) -> tuple[str, str | None]:
+    if current.get("publication") != _INCOMPLETE:
+        return "publication", _INCOMPLETE
+    for key in _FIELDS:
+        if current.get(key) != desired.get(key):
+            return key, desired.get(key)
+    return "publication", _CONFIRMED
+
+
+def _values(item: Item) -> dict[str, str]:
+    return {name: value for name, value in item.values.items() if name in (*_FIELDS, "publication")}
+
+
+def _same_content(payload: dict, item: Item, anchor: str) -> bool:
+    url = payload["issue_url"]
+    if url is None:
+        return item.content_type == "DraftIssue"
+    return (
+        item.content_type == "Issue" and item.content_id == anchor
+        and item.url is not None and item.url.casefold() == url.casefold()
+    )
+
+
+def _matches(delivery: sqlite3.Row, item: Item, payload: dict) -> bool:
+    return (
+        not item.archived
+        and item.id == delivery["item_id"]
+        and item.content_type == delivery["content_type"]
+        and item.content_id == delivery["content_id"]
+        and _same_content(payload, item, delivery["content_id"])
+    )
+
+
+class TaskSync:
+    def __init__(self, store: TaskStore, provider: Callable[[BoardConfig], GitHubProjects] = GitHubProjects) -> None:
+        self.store = store
+        self.provider = provider
+
+    def _prepare(self) -> None:
+        with self.store.transaction(write=True) as db:
+            for statement in _SCHEMA:
+                db.execute(statement)
+
+    def check(self) -> dict:
+        """Verify the trusted remote destination without reading or writing tasks."""
+        config = _board_config(TaskPolicy.load())
+        try:
+            board = self.provider(config).verify()
+        except ConfigurationError:
+            raise TaskError("github_configuration", "GitHub Project identity or fields did not match.") from None
+        except ReadError:
+            raise TaskError("github_read_unavailable", "Could not verify the configured GitHub Project.") from None
+        return {
+            "project_id": board.id, "url": board.url, "can_update": board.can_update,
+            "field_ids": {name: field.id for name, field in board.fields.items()},
+        }
+
+    def status(self, task_id: str, revision: int) -> str:
+        # Local status remains readable before any synchronization schema is installed.
+        with self.store.transaction() as db:
+            row = db.execute(
+                "SELECT status FROM task_outbox WHERE task_id=? AND revision=?", (task_id, revision),
+            ).fetchone()
+            initialized = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='task_deliveries'",
+            ).fetchone()
+            if initialized and row and row["status"] == "pending":
+                delivery = db.execute(
+                    "SELECT attempt_id,conflict FROM task_deliveries WHERE task_id=?", (task_id,),
+                ).fetchone()
+                if delivery and delivery["conflict"]:
+                    return "conflict"
+                if delivery and delivery["attempt_id"]:
+                    return "review"
+        return row["status"] if row else "unknown"
+
+    def reconcile(self, task_id: str, destination: str, *, keep_local: str | None = None) -> dict:
+        """Inspect a frozen projection, or acknowledge exactly what the operator reviewed."""
+        self._prepare()
+        with self.store.dispatch_lock(destination):
+            with self.store.transaction() as db:
+                op = db.execute(
+                    """SELECT o.*,t.task_key FROM task_outbox o
+                       JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+                       WHERE o.task_id=? AND o.destination=?""", (task_id, destination),
+                ).fetchone()
+                delivery = db.execute("SELECT * FROM task_deliveries WHERE task_id=?", (task_id,)).fetchone()
+            if op is None or delivery is None or not delivery["conflict"] or not delivery["item_id"]:
+                raise TaskError("no_verified_conflict", "A verified remote item with a recorded conflict is required.")
+            if delivery["attempt_id"]:
+                raise TaskError("mutation_uncertain", "An unresolved mutation still requires reconciliation by sync.")
+            policy, payload, config = _authorize(op)
+            try:
+                provider = self.provider(config)
+                board = provider.verify()
+                if _signature(config, board) != delivery["board_signature"]:
+                    raise ConfigurationError
+                item = provider.get_item(delivery["item_id"])
+            except ConfigurationError:
+                raise TaskError("github_configuration", "GitHub Project identity or fields did not match.") from None
+            except ReadError:
+                raise TaskError("github_read_unavailable", "Could not verify the conflicting remote item.") from None
+            if not _matches(delivery, item, payload):
+                raise TaskError("remote_identity_changed", "The original project item must be restored first.")
+            observed = _values(item)
+            token = hashlib.sha256(_json([
+                op["id"], op["revision"], delivery["board_signature"], delivery["generation"],
+                op["policy_fingerprint"], item.id, item.content_id, observed,
+            ]).encode()).hexdigest()
+            if keep_local is None:
+                return {
+                    "task_key": op["task_key"], "status": "conflict", "review_token": token,
+                    "confirmed": json.loads(delivery["confirmed"]) if delivery["confirmed"] else None,
+                    "observed": observed, "local": _projection(payload),
+                }
+            if token != keep_local:
+                raise TaskError("stale_conflict_review", "The reviewed projection changed. Inspect the conflict again.")
+            fresh, _, current_config = _authorize(op)
+            if fresh.fingerprint != policy.fingerprint or current_config != config:
+                raise TaskError("queued_context_revoked", "Queued policy changed during conflict review.")
+            with self.store.transaction(write=True) as db:
+                if not self._current(db, op):
+                    raise TaskError("stale_conflict_review", "The local revision changed. Inspect the conflict again.")
+                db.execute(
+                    "UPDATE task_deliveries SET conflict=NULL,verified=?,observed=? WHERE task_id=?",
+                    (_json(observed), _json(observed), task_id),
+                )
+                self._status(db, op, "pending", None)
+            return {"task_key": op["task_key"], "status": "pending"}
+
+    def queue(self, profile: str, destination: str) -> list[dict]:
+        self._prepare()
+        with self.store.transaction() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT o.id,t.task_key,o.revision,o.destination,
+                          CASE WHEN o.status='synced' THEN o.status
+                               WHEN o.revision!=t.revision THEN 'superseded'
+                               WHEN o.destination!=? THEN 'destination_changed'
+                               WHEN o.status='pending' AND d.conflict IS NOT NULL THEN 'conflict'
+                               WHEN o.status='pending' AND d.attempt_id IS NOT NULL THEN 'review'
+                               ELSE o.status END AS status,
+                          CASE WHEN t.revision=o.revision THEN d.detail END AS detail,
+                          CASE WHEN t.revision=o.revision THEN d.item_id END AS item_id,
+                          a.id AS attempt_id, a.revision AS attempt_revision, a.generation,
+                          a.step, a.result AS attempt_result
+                   FROM task_outbox o JOIN tasks t ON t.id=o.task_id
+                   LEFT JOIN task_deliveries d ON d.task_id=t.id
+                   LEFT JOIN task_delivery_attempts a ON a.id=d.attempt_id AND t.revision=o.revision
+                   WHERE o.profile=? ORDER BY o.rowid""", (destination, profile),
+            )]
+
+    def sync(self, profile: str, destination: str, *, automatic: bool = False) -> dict:
+        self._prepare()
+        with self.store.transaction() as db:
+            task_ids = [row[0] for row in db.execute(
+                """SELECT o.task_id FROM task_outbox o JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+                   WHERE o.destination=? AND o.profile=? AND o.status!='synced' ORDER BY o.rowid""",
+                (destination, profile),
+            )]
+        for task_id in task_ids:
+            # One pass can project every field. Leave pending work for the next run
+            # if local revisions keep arriving while this writer is active.
+            for _ in range(2 * (len(_FIELDS) + 4)):
+                result = self._step(task_id, profile, destination, automatic)
+                if result == "paused":
+                    return self._summary(profile, destination)
+                if result != "continue":
+                    break
+        return self._summary(profile, destination)
+
+    def audit(self, profile: str, destination: str, *, after: int = 0) -> dict:
+        """Compare a bounded page of published items without dispatching mutations."""
+        if not 0 <= after < 2**63 - 1:
+            raise TaskError("invalid_audit_cursor", "Use an audit cursor returned by the previous page.")
+        self._prepare()
+        with self.store.transaction() as db:
+            rows = db.execute(
+                """SELECT o.*,t.task_key,o.rowid AS audit_cursor FROM task_outbox o
+                   JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+                   WHERE o.destination=? AND o.profile=? AND o.status='synced' AND o.rowid>?
+                   ORDER BY o.rowid LIMIT ?""",
+                (destination, profile, after, _AUDIT_PAGE_SIZE + 1),
+            ).fetchall()
+        page = rows[:_AUDIT_PAGE_SIZE]
+        return {
+            "audited": [self._audit_item(op) for op in page],
+            "next_cursor": page[-1]["audit_cursor"] if len(rows) > len(page) else None,
+        }
+
+    def _audit_item(self, op: sqlite3.Row) -> dict:
+        result = {"task_key": op["task_key"], "revision": op["revision"]}
+        with self.store.dispatch_lock(op["destination"]):
+            with self.store.transaction() as db:
+                if not self._current(db, op, synchronized=True):
+                    return {**result, "status": "superseded"}
+                delivery = db.execute(
+                    "SELECT * FROM task_deliveries WHERE task_id=?", (op["task_id"],),
+                ).fetchone()
+            if not delivery or not delivery["item_id"] or not delivery["confirmed"]:
+                return {**result, "status": "unavailable", "detail": "projection_missing"}
+            observed = None
+            try:
+                _, payload, config = _authorize(op)
+                provider = self.provider(config)
+                if _signature(config, provider.verify()) != delivery["board_signature"]:
+                    return {**result, "status": "unavailable", "detail": "github_destination_changed"}
+                item = provider.get_item(delivery["item_id"])
+                if not _matches(delivery, item, payload):
+                    detail = "remote_archived" if item.archived else "remote_identity_changed"
+                else:
+                    observed = _values(item)
+                    detail = "remote_fields_changed" if observed != json.loads(delivery["confirmed"]) else None
+            except TaskError as error:
+                return {**result, "status": "unavailable", "detail": error.code}
+            except ConfigurationError:
+                return {**result, "status": "unavailable", "detail": "github_configuration"}
+            except ItemUnavailable:
+                detail = "remote_item_unavailable"
+            except ReadError:
+                return {**result, "status": "unavailable", "detail": "github_read_unavailable"}
+
+            with self.store.transaction(write=detail is not None) as db:
+                if not self._current(db, op, synchronized=True):
+                    return {**result, "status": "superseded"}
+                if detail is not None:
+                    self._status(db, op, "conflict", detail)
+                    db.execute(
+                        "UPDATE task_deliveries SET conflict=?,observed=? WHERE task_id=?",
+                        (detail, _json(observed) if observed is not None else None, op["task_id"]),
+                    )
+            return {**result, "status": "conflict", "detail": detail} if detail else {**result, "status": "verified"}
+
+    def _summary(self, profile: str, destination: str) -> dict:
+        return {
+            "sync_mode": self.store.modes(destination)["sync_mode"],
+            "operations": self.queue(profile, destination),
+        }
+
+    def _step(self, task_id: str, profile: str, destination: str, automatic: bool) -> str:
+        with self.store.dispatch_lock(destination):
+            mode = self.store.modes(destination)["sync_mode"]
+            if mode not in (("auto",) if automatic else ("manual", "auto")):
+                return "paused"
+            with self.store.transaction() as db:
+                op = db.execute(
+                    """SELECT o.*, t.task_key FROM task_outbox o
+                       JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+                       WHERE o.task_id=? AND o.profile=? AND o.destination=? AND o.status!='synced'""",
+                    (task_id, profile, destination),
+                ).fetchone()
+                delivery = db.execute("SELECT * FROM task_deliveries WHERE task_id=?", (task_id,)).fetchone()
+                attempt = db.execute(
+                    "SELECT * FROM task_delivery_attempts WHERE id=?", (delivery["attempt_id"],),
+                ).fetchone() if delivery and delivery["attempt_id"] else None
+            if op is None:
+                return "done"
+            try:
+                _, payload, config = _authorize(op)
+                if delivery and delivery["conflict"]:
+                    return self._record(op, "conflict", delivery["conflict"])
+                provider = self.provider(config)
+                board = provider.verify()
+                if not board.can_update:
+                    raise ConfigurationError("Project cannot be updated")
+                signature = _signature(config, board)
+                if delivery and delivery["board_signature"] not in (None, signature):
+                    return self._record(op, "blocked", "github_destination_changed")
+                if attempt:
+                    return self._recover(op, payload, delivery, attempt, provider)
+                if delivery and delivery["item_id"]:
+                    return self._project(op, payload, delivery, provider, config)
+                return self._create(op, payload, provider, config, signature)
+            except TaskError as error:
+                return self._record(op, "blocked", error.code)
+            except ConfigurationError:
+                return self._record(op, "blocked", "github_configuration")
+            except ReadError:
+                return self._record(op, "review" if attempt else "pending", "github_read_unavailable")
+
+    @staticmethod
+    def _current(db: sqlite3.Connection, op: sqlite3.Row, *, synchronized: bool = False) -> bool:
+        return db.execute(
+            """SELECT 1 FROM task_outbox o JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+               WHERE o.id=? AND o.revision=? AND (o.status='synced')=?""",
+            (op["id"], op["revision"], synchronized),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _status(db: sqlite3.Connection, op: sqlite3.Row, status: str, detail: str | None) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO task_deliveries(task_id,destination) VALUES (?,?)",
+            (op["task_id"], op["destination"]),
+        )
+        db.execute("UPDATE task_outbox SET status=? WHERE id=?", (status, op["id"]))
+        db.execute("UPDATE task_deliveries SET detail=? WHERE task_id=?", (detail, op["task_id"]))
+
+    def _record(
+        self, op: sqlite3.Row, status: str, detail: str | None, observed: dict | None = None,
+    ) -> str:
+        with self.store.transaction(write=True) as db:
+            if not self._current(db, op):
+                return "continue"
+            self._status(db, op, status, detail)
+            if status == "conflict" and observed is not None:
+                db.execute(
+                    "UPDATE task_deliveries SET conflict=?,observed=? WHERE task_id=?",
+                    (detail, _json(observed), op["task_id"]),
+                )
+            elif status == "conflict":
+                db.execute("UPDATE task_deliveries SET conflict=? WHERE task_id=?", (detail, op["task_id"]))
+        return "done"
+
+    def _intent(
+        self, op: sqlite3.Row, signature: str,
+        step: str, base: dict, expected: dict, anchor: str | None = None,
+    ) -> sqlite3.Row | None:
+        with self.store.transaction(write=True) as db:
+            if not self._current(db, op):
+                return None
+            self._status(db, op, "pending", None)
+            delivery = db.execute("SELECT * FROM task_deliveries WHERE task_id=?", (op["task_id"],)).fetchone()
+            if delivery["attempt_id"] is not None:
+                return None
+            attempt_id = str(uuid4())
+            generation = delivery["generation"] + 1
+            db.execute(
+                """INSERT INTO task_delivery_attempts
+                   (id,operation_id,task_id,revision,generation,step,anchor,base,expected)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (attempt_id, op["id"], op["task_id"], op["revision"], generation, step, anchor,
+                 _json(base), _json(expected)),
+            )
+            db.execute(
+                "UPDATE task_deliveries SET attempt_id=?,generation=?,board_signature=? WHERE task_id=?",
+                (attempt_id, generation, signature, op["task_id"]),
+            )
+            return db.execute("SELECT * FROM task_delivery_attempts WHERE id=?", (attempt_id,)).fetchone()
+
+    def _before_send(self, op: sqlite3.Row, config: BoardConfig, attempt: sqlite3.Row) -> Callable[[], None]:
+        def recheck() -> None:
+            # The adapter can perform more network reads after the intent is persisted.
+            # Recheck authorization and the current revision at the end of those reads.
+            _, _, current_config = _authorize(op)
+            if current_config != config:
+                raise TaskError("queued_context_revoked", "Queued policy changed during synchronization.")
+            with self.store.transaction() as db:
+                active = db.execute(
+                    "SELECT attempt_id,generation FROM task_deliveries WHERE task_id=?", (op["task_id"],),
+                ).fetchone()
+                if not self._current(db, op) or tuple(active or ()) != (attempt["id"], attempt["generation"]):
+                    raise _Superseded
+
+        return recheck
+
+    def _settle(
+        self, op: sqlite3.Row, attempt: sqlite3.Row, result: str, *,
+        item: Item | None = None, detail: str | None = None, blocked: bool = False,
+    ) -> str:
+        observed = _values(item) if item is not None else None
+        with self.store.transaction(write=True) as db:
+            delivery = db.execute("SELECT * FROM task_deliveries WHERE task_id=?", (op["task_id"],)).fetchone()
+            if (delivery["attempt_id"], delivery["generation"]) != (attempt["id"], attempt["generation"]):
+                return "continue"
+            current = self._current(db, op)
+            if not current:
+                db.execute(
+                    "UPDATE task_delivery_attempts SET result=?,late_response=? WHERE id=?",
+                    (result if result == "not_sent" else "stale_response",
+                     _json({"result": result, "detail": detail, "values": observed, "item_id": item.id if item else None}),
+                     attempt["id"]),
+                )
+                if result == "not_sent":
+                    db.execute("UPDATE task_deliveries SET attempt_id=NULL WHERE task_id=?", (op["task_id"],))
+                return "continue"
+            db.execute(
+                "UPDATE task_delivery_attempts SET result=?,observed=?,response_item_id=? WHERE id=? AND generation=?",
+                (result, _json(observed) if observed is not None else None,
+                 item.id if item else None, attempt["id"], attempt["generation"]),
+            )
+            if result == "uncertain":
+                self._status(db, op, "review", detail)
+                return "done"
+            if result == "not_sent":
+                db.execute("UPDATE task_deliveries SET attempt_id=NULL WHERE task_id=?", (op["task_id"],))
+                self._status(db, op, "blocked" if blocked else "pending", detail)
+                return "done"
+            if result in ("confirmed", "reconciled") and item is not None:
+                if not self._identity_available(db, op, item):
+                    result, detail = "conflict", "remote_identity_already_linked"
+                    db.execute("UPDATE task_delivery_attempts SET result=? WHERE id=?", (result, attempt["id"]))
+                else:
+                    db.execute(
+                        """UPDATE task_deliveries
+                           SET attempt_id=NULL,item_id=?,content_id=?,content_type=?,verified=?,observed=?
+                           WHERE task_id=?""",
+                        (item.id, item.content_id, item.content_type, _json(observed), _json(observed), op["task_id"]),
+                    )
+                    self._status(db, op, "pending", None)
+                    return "continue"
+            db.execute(
+                "UPDATE task_deliveries SET attempt_id=NULL,conflict=?,observed=? WHERE task_id=?",
+                (detail, _json(observed) if observed is not None else None, op["task_id"]),
+            )
+            self._status(db, op, "conflict", detail)
+            return "done"
+
+    @staticmethod
+    def _identity_available(db: sqlite3.Connection, op: sqlite3.Row, item: Item) -> bool:
+        return db.execute(
+            """SELECT 1 FROM task_deliveries WHERE destination=? AND task_id!=?
+               AND (item_id=? OR content_id=?)""",
+            (op["destination"], op["task_id"], item.id, item.content_id),
+        ).fetchone() is None
+
+    def _create(self, op, payload, provider, config, signature) -> str:
+        issue_url = payload["issue_url"]
+        step = "link_issue" if issue_url else "create_draft"
+        anchor = provider.resolve_issue(issue_url) if issue_url else f"PM Flow task UUID: {payload['id']}"
+        found = provider.find_issue(anchor) if issue_url else provider.find_draft(anchor)
+        if found:
+            if len(found) != 1:
+                return self._record(op, "conflict", "multiple_remote_matches")
+            item = provider.get_item(found[0].id)
+            if item.archived or not _same_content(payload, item, anchor) or _values(item):
+                return self._record(op, "conflict", "existing_remote_projection", _values(item))
+            return self._adopt(op, item, signature)
+
+        attempt = self._intent(op, signature, step, {}, {}, anchor)
+        if attempt is None:
+            return "continue"
+        before_send = self._before_send(op, config, attempt)
+        try:
+            if issue_url:
+                result = provider.add_issue(anchor, expected_url=issue_url, before_send=before_send)
+            else:
+                result = provider.add_draft(
+                    payload["title"], f"{anchor}\nPM Flow key: {payload['task_key']}", before_send=before_send,
+                )
+        except _Superseded:
+            return self._settle(op, attempt, "not_sent", detail="superseded_before_dispatch")
+        except TaskError as error:
+            return self._settle(op, attempt, "not_sent", detail=error.code, blocked=True)
+        except MutationUncertain:
+            return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
+        except ConfigurationError:
+            return self._settle(op, attempt, "not_sent", detail="github_configuration", blocked=True)
+        except ReadError:
+            return self._settle(op, attempt, "not_sent", detail="github_write_unavailable")
+        try:
+            item = provider.get_item(result.id)
+        except (ConfigurationError, ReadError):
+            return self._settle(op, attempt, "uncertain", detail="create_readback_unavailable")
+        return self._created(op, payload, attempt, item, "confirmed")
+
+    def _adopt(self, op: sqlite3.Row, item: Item, signature: str) -> str:
+        with self.store.transaction(write=True) as db:
+            if not self._current(db, op):
+                return "continue"
+            self._status(db, op, "pending", None)
+            if not self._identity_available(db, op, item):
+                self._status(db, op, "conflict", "remote_identity_already_linked")
+                db.execute(
+                    "UPDATE task_deliveries SET conflict=? WHERE task_id=?",
+                    ("remote_identity_already_linked", op["task_id"]),
+                )
+                return "done"
+            db.execute(
+                """UPDATE task_deliveries SET board_signature=?,item_id=?,content_id=?,content_type=?
+                   WHERE task_id=?""",
+                (signature, item.id, item.content_id, item.content_type, op["task_id"]),
+            )
+        return "continue"
+
+    def _created(self, op, payload, attempt, item: Item, result: str) -> str:
+        if item.archived or not _same_content(payload, item, attempt["anchor"]) or _values(item):
+            return self._settle(op, attempt, "conflict", item=item, detail="existing_remote_projection")
+        return self._settle(op, attempt, result, item=item)
+
+    def _recover(self, op, payload, delivery, attempt, provider) -> str:
+        if attempt["step"] in _CREATE:
+            anchor = attempt["anchor"]
+            found = provider.find_issue(anchor) if attempt["step"] == "link_issue" else provider.find_draft(anchor)
+            if len(found) != 1:
+                detail = "multiple_remote_matches" if found else "creation_match_not_found"
+                return self._record(op, "review", detail)
+            item = provider.get_item(found[0].id)
+            return self._created(op, payload, attempt, item, "reconciled")
+        item = provider.get_item(delivery["item_id"])
+        if not _matches(delivery, item, payload):
+            return self._settle(op, attempt, "conflict", item=item, detail="remote_identity_changed")
+        values = _values(item)
+        if values == json.loads(attempt["expected"]):
+            return self._settle(op, attempt, "reconciled", item=item)
+        if values == json.loads(attempt["base"]):
+            return self._settle(op, attempt, "uncertain", item=item, detail="update_outcome_unknown")
+        return self._settle(op, attempt, "conflict", item=item, detail="remote_fields_changed")
+
+    def _project(self, op, payload, delivery, provider, config) -> str:
+        item = provider.get_item(delivery["item_id"])
+        current = _values(item)
+        if not _matches(delivery, item, payload):
+            return self._record(op, "conflict", "remote_identity_changed", current)
+        if current != json.loads(delivery["verified"]):
+            return self._record(op, "conflict", "remote_fields_changed", current)
+        desired = _projection(payload)
+        if current == desired:
+            return self._finish(op, current)
+        step, value = _field_step(current, desired)
+        expected = current.copy()
+        if value is None:
+            expected.pop(step, None)
+        else:
+            expected[step] = value
+        attempt = self._intent(op, delivery["board_signature"], step, current, expected)
+        if attempt is None:
+            return "continue"
+        try:
+            updated = provider.set_field(item.id, step, value, expected=item, before_send=self._before_send(op, config, attempt))
+        except _Superseded:
+            return self._settle(op, attempt, "not_sent", detail="superseded_before_dispatch")
+        except TaskError as error:
+            return self._settle(op, attempt, "not_sent", detail=error.code, blocked=True)
+        except ConcurrentEdit as error:
+            return self._settle(op, attempt, "conflict", item=error.item, detail="remote_fields_changed")
+        except MutationUncertain:
+            return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
+        except ConfigurationError:
+            return self._settle(op, attempt, "not_sent", detail="github_configuration", blocked=True)
+        except ReadError:
+            return self._settle(op, attempt, "not_sent", detail="github_write_unavailable")
+        if not _matches(delivery, updated, payload) or _values(updated) != expected:
+            return self._settle(op, attempt, "conflict", item=updated, detail="remote_fields_changed")
+        return self._settle(op, attempt, "confirmed", item=updated)
+
+    def _finish(self, op: sqlite3.Row, values: dict) -> str:
+        with self.store.transaction(write=True) as db:
+            if not self._current(db, op):
+                return "continue"
+            db.execute("UPDATE task_deliveries SET confirmed=? WHERE task_id=?", (_json(values), op["task_id"]))
+            self._status(db, op, "synced", None)
+        return "done"

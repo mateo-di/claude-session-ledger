@@ -1,0 +1,5 @@
+{
+  "name": "opencode-pm-task-tracking",
+  "module": "index.ts",
+  "type": "module"
+}
