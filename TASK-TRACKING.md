@@ -1,0 +1,135 @@
+# Personal task tracking
+
+Capture an outcome and its next step in PM Flow. Use its stable `PM-1`-style key to resume from another session, including after an interruption. The task database stores the local state and pending updates. GitHub Projects shows each confirmed update when synchronization is enabled. Project documents and session journals continue to hold plans, decisions, and evidence.
+
+The examples use the managed `~/.local/bin/pm-scaffold.py` launcher. In a source checkout, substitute its absolute `bin/pm` path.
+
+## Set up a local scope
+
+Create `${XDG_CONFIG_HOME:-$HOME/.config}/pm-flow/tasks.toml` as a regular file owned by your user. Use mode `0600` for the file and `0700` for its directory. Replace the example paths with existing directories you control. Omit repository entries you do not use. Include exclusions for all work roots. A repository entry uses its primary checkout and expected GitHub remote. PM Flow validates registered worktrees and checks effective paths, including symlink targets.
+
+```toml
+destination = "personal-pilot"
+personal_roots = ["~/projects"]
+excluded_roots = ["~/projects-work", "~/vscode-work"]
+categories = ["research", "personal-ops"]
+allowed_links = []
+
+[[repositories]]
+root = "~/vscode/my-personal-repo"
+remote = "https://github.com/my-login/my-personal-repo.git"
+```
+
+Start from an allowed worktree. Use `--project <name>` when PM Flow cannot resolve a unique project folder. Outside Git, work under an allowed personal root and pass `--category` on each command. Start in `observe` and `paused`.
+
+```sh
+pm-scaffold.py task mode --hook-mode observe --sync-mode paused
+pm-scaffold.py task find "Review restore flow"
+pm-scaffold.py task start --title "Review restore flow" --next-step "Check the recovery fixture"
+pm-scaffold.py task list --view open
+pm-scaffold.py task status PM-1
+pm-scaffold.py task queue --json
+```
+
+## Work from a task
+
+- Search before starting another outcome. Use `task link <issue-url> --title ... --next-step ...` to reuse an eligible GitHub issue. Capture a new task with `task start` when there is no match. Use `--request-id` if a caller may retry the same capture.
+- Pass `--client <client> --session <native-session-id>` to `start`, `link` or `resume PM-1` to bind the execution. Use `--execution <native-worker-id>` only for a verified child. `resume` changes the binding. Use `update PM-1 --state in_progress` to change the task state as needed.
+- Record a result with `update PM-1 --progress --next-step "Check the second fixture"`. Set `--state blocked` with both `--blocker` and `--unblock`. Set `--state paused` with `--pause-reason`. A move to `in_review` or `done` requires `--evidence`.
+- Use `list --view followup` for tasks due for follow-up and `list --view blocked` for blockers. Run `open PM-1` for the issue link or the Project URL and key. The Herdr task popup can recover work by the pane's native session on enabled personal profiles.
+
+## Connect a private GitHub Project
+
+Use a dedicated private, open Project owned by your personal account. From the trusted checkout that pins the integration login, verify the selected account and retrieve the Project ID and field IDs. GitHub requires `read:project` for these reads and `project` for writing. Grant access through account setup for the selected pin. [GitHub Projects API authentication](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects#authentication)
+
+```sh
+gh autoaccount exec --require-pin --expect-user my-login --verify-identity -- gh project view 1 --owner my-login --format json
+gh autoaccount exec --require-pin --expect-user my-login --verify-identity -- gh project field-list 1 --owner my-login --format json
+```
+
+Create these Project custom fields with the exact names and types. PM Flow verifies them before sending changes.
+
+| Type | Names and options |
+|---|---|
+| Text | Clave PM, Próximo paso, Bloqueo, Desbloqueo, Motivo de pausa, Evidencia |
+| Date | Inicio, Último avance, Seguimiento, Revisar pausa, Cierre |
+| Single select | Estado PM with Pendiente, En curso, En revisión, Bloqueada, Pausada, Terminada |
+| Single select | Publicación PM with Incompleta, Confirmada |
+
+Set `board_url` before any TOML table. Add `[github]` after the repository entries. Explicit field ID pins are optional. If you add `[github.field_ids]`, supply all 13 IDs under the keys `task_key`, `state`, `next_step`, `blocker`, `unblock`, `pause_reason`, `evidence`, `started_on`, `progressed_on`, `followup_on`, `pause_review_on`, `closed_on`, and `publication`.
+
+```toml
+[github]
+login = "my-login"
+owner = "my-login"
+number = 1
+project_id = "PVT_replace_with_Project_node_ID"
+pin_cwd = "~/vscode/my-personal-repo"
+```
+
+Set `board_url = "https://github.com/users/my-login/projects/1"` for `task open` on drafts. Set the board configuration before capturing the tasks you intend to publish. Changes to the trusted policy can invalidate existing bindings or the provenance of queued updates. Inspect the local queue before changing policy or destination.
+
+Turn off built-in automation that updates status or archives items during the pilot. Save operational views filtered to `Publicación PM` = `Confirmada`. Group or filter by `Estado PM`. Use a follow-up view on `Seguimiento` with `<=@today` and a recently completed view with a relative filter on `Cierre`. Check both filters in the pilot board. [GitHub Projects filters](https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/filtering-projects)
+
+## Enable the pilot
+
+From an allowed context, inspect the queue. Enable manual sync, capture an approved fixture task, then explicitly send it. Check the queue response and locate the card by `Clave PM`. Use a second fixture to exercise a linked issue.
+
+```sh
+pm-scaffold.py task queue --json
+pm-scaffold.py task sync --check --json
+pm-scaffold.py task mode --sync-mode manual
+pm-scaffold.py task start --title "Pilot recovery check" --next-step "Read the confirmed card"
+pm-scaffold.py task sync --json
+```
+
+Verify the check result shows the expected Project ID, field IDs, and `can_update: true` before sending. Use `task open <key>` with the key returned by the pilot capture.
+
+The companion managed configuration uses the personal `features.pmTaskTracking.enabled` flag to load the Codex, Claude Code and OpenCode adapters and the Herdr popup. Start in observation. Use `task diagnose --json` to inspect the last observed event, route, and mode per client. It also reports a bounded count of unbound checkpoints and the latest timestamp. Measure coverage against an independent count of eligible tasks. Open the runtime's hook settings to check loading and trust when the client is unseen.
+
+A verified native edit route can enforce a binding only when its individual `enforceCodex`, `enforceClaude` or `enforceOpenCode` flag and the CLI `--hook-mode enforce` are enabled. Use explicit capture for research and for routes whose execution or target cannot be correlated.
+
+## Pause and recover
+
+Run `pm-scaffold.py task mode --sync-mode paused --hook-mode observe` from an allowed context. Pause waits on the writer's lock. Once the command confirms, another outbound attempt cannot start. Inspect `task queue --json` for the affected operation, latest attempt, and synchronization state. Keep the local task database and its queue together through cleanup or rollback.
+
+Use `task sync --audit --json` to compare up to 20 previously confirmed cards with the board, even while synchronization is paused. It reads GitHub and records any conflicts locally. Run `task sync --audit <cursor> --json` with each returned `next_cursor` until the cursor is `null`.
+
+If a create or link response was lost, run an authorized sync to reconcile the existing item by its exact correlation. A sync can adopt a single matching item. Missing or ambiguous results require review because the previous request may still have applied.
+
+A conflicting remote change to a managed field freezes the projection. Run `task reconcile PM-1 --json` to compare the confirmed, local, and observed values. To publish the local state, pass its fresh `review_token` to `task reconcile PM-1 --keep-local <review-token>` and then run an authorized sync. To use a valid remote change, first record it through `task update` and inspect the conflict again. Changing the local revision or the remote observation expires the previous review. Keep priority and card ordering in the Project.
+
+After a policy change that preserves the authorized board and account, resume the binding in a still-authorized scope and record a substantive checkpoint, such as an updated next step. The new revision captures the current policy. An identical update leaves the old provenance in place. Review any uncertain attempt before resuming sends. Use a distinct destination for a different board or account. Existing tasks and queued operations retain their original destination.
+
+## Optional scheduler on Linux
+
+After verifying manual sync and pause on the pilot, review the queue and use `pm-scaffold.py task mode --sync-mode auto --reviewed-queue`. A user timer can then invoke the same dispatcher. The service working directory must be an allowed context. If it is a personal non-Git directory, add an explicit `--category` to the invocation.
+
+### `pm-task-sync.service`
+
+```ini
+[Unit]
+Description=Synchronize PM Flow tasks
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/vscode/my-personal-repo
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/pm-scaffold.py task sync --automatic --json
+```
+
+### `pm-task-sync.timer`
+
+```ini
+[Unit]
+Description=Schedule PM Flow synchronization
+
+[Timer]
+OnCalendar=*-*-* *:00/10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Install the files in the user's systemd unit directory. Run `systemctl --user daemon-reload` and `systemctl --user enable --now pm-task-sync.timer`. Inspect runs with `journalctl --user -u pm-task-sync.service` and confirm results in the local queue. To roll back, pause synchronization before running `systemctl --user disable --now pm-task-sync.timer`. Each timer invocation respects the destination's current synchronization mode. [systemd timer reference](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)

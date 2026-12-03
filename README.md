@@ -26,6 +26,8 @@ claude plugin install pm-flow@claude-session-ledger
 
 The marketplace is named `claude-session-ledger` and lists one plugin, `pm-flow`. To use the CLI outside Claude Code, put `bin/pm` on your `PATH`.
 
+See [Personal task tracking](TASK-TRACKING.md) for setup, daily commands, and the optional GitHub Projects and agent integrations.
+
 ## Optional: Planning with Files
 
 Install the [Planning with Files (PWF) Claude Code plugin](https://github.com/OthmanAdi/planning-with-files) alongside `pm-flow` to use this integration. Neither plugin needs the other for its normal workflow.

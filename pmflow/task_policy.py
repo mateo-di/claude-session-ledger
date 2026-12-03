@@ -1,0 +1,333 @@
+"""Authorization and outbound field checks for the personal task pilot."""
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import tomllib
+
+from pmflow.gitutil import read_common_dir, remote_key
+from pmflow.task_store import QueueOrigin, TaskError
+
+IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+REPO_KEY = re.compile(r"github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
+ISSUE_PATH = re.compile(r"/issues/[1-9][0-9]*")
+URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s<>`\[\]()\"']+")
+ABSOLUTE_PATH = re.compile(r"(?<![\w/])(?:~?/+[\w.-]|[A-Za-z]:[\\/]|\\\\[^\s\\])")
+CREDENTIAL = re.compile(
+    r"(?i)\b(?:gh[pousr]_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|"
+    r"AKIA[A-Z0-9]{16}|bearer\s+[a-z0-9_.+/=-]{8,}|"
+    r"(?:password|api[_ -]?key|token|secret)[\"']?\s*[:=]\s*[\"']?[^\s\"']{6,})"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+TEXT_FIELDS = ("title", "next_step", "blocker", "unblock", "pause_reason", "evidence")
+
+
+def _config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not base.is_absolute():
+        raise TaskError("policy_config", "XDG_CONFIG_HOME must be absolute.")
+    return base / "pm-flow" / "tasks.toml"
+
+
+def _path_value(value: str) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Path is relative")
+    return path.resolve(strict=True)
+
+
+def _paths(values: list[str]) -> tuple[Path, ...]:
+    if not isinstance(values, list):
+        raise TypeError("Expected a list of paths")
+    result = tuple(_path_value(value) for value in values)
+    if any(not path.is_dir() or path == Path(path.anchor) for path in result):
+        raise ValueError("Expected a directory below the filesystem root")
+    return result
+
+
+def _url_parts(value: str):
+    if any(char.isspace() or ord(char) < 32 for char in value) or "%" in value:
+        raise ValueError("Invalid URL characters")
+    parts = urlsplit(value)
+    if (parts.scheme != "https" or not parts.hostname or parts.netloc != parts.hostname
+            or parts.query or parts.fragment or "\\" in parts.path
+            or any(piece in (".", "..") for piece in parts.path.split("/"))):
+        raise ValueError("Expected an HTTPS URL without credentials, query parameters or fragment")
+    return parts
+
+
+def _read_config(path: Path) -> dict:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        parent = path.parent.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or parent.st_uid != os.getuid() or (info.st_mode | parent.st_mode) & 0o022
+                or info.st_size > 65536):
+            raise ValueError("Task configuration is not owner-controlled")
+        return tomllib.load(file)
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    try:
+        return subprocess.run(
+            ["git", "-c", "safe.bareRepository=explicit", "-C", str(cwd), *args],
+            capture_output=True, text=True, timeout=0.20, env=env, check=False,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        raise TaskError("unknown_context", "Could not verify Git repository identity.") from None
+
+
+def _worktree(path: Path) -> tuple[Path, Path] | None:
+    answer = _git(path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+    if answer.returncode == 0:
+        try:
+            root, common = [_path_value(line) for line in answer.stdout.splitlines()]
+            if path.is_relative_to(root):
+                return root, common
+        except (OSError, ValueError):
+            pass
+    if "not a git repository" in answer.stderr:
+        return None
+    raise TaskError("unknown_context", "Could not verify Git worktree.")
+
+
+def _directory_identity(path: Path) -> str:
+    info = path.stat()
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+@dataclass(frozen=True)
+class TaskContext:
+    profile: str
+    destination: str
+    scope: str
+    context_id: str
+    cwd: Path
+    repo_root: Path | None
+    category: str | None
+    origin: QueueOrigin
+
+    def store_args(self) -> dict[str, str]:
+        return {"profile": self.profile, "destination": self.destination, "scope": self.scope,
+                "context_id": self.context_id}
+
+
+@dataclass(frozen=True)
+class TaskPolicy:
+    destination: str
+    personal_roots: tuple[Path, ...]
+    excluded_roots: tuple[Path, ...]
+    categories: frozenset[str]
+    repositories: dict[Path, str]
+    allowed_links: tuple[str, ...]
+    board_url: str | None
+    fingerprint: str
+    github: dict | None = None
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "TaskPolicy":
+        try:
+            conf = _read_config(path if path is not None else _config_path())
+            destination = conf["destination"]
+            if not IDENTIFIER.fullmatch(destination):
+                raise ValueError("Invalid destination")
+            personal_roots = _paths(conf.get("personal_roots", []))
+            excluded_roots = _paths(conf.get("excluded_roots", []))
+            categories = conf.get("categories", [])
+            if not isinstance(categories, list) or any(not IDENTIFIER.fullmatch(value) for value in categories):
+                raise ValueError("Invalid category")
+            repositories = {}
+            for item in conf.get("repositories", []):
+                root = _path_value(item["root"])
+                expected = item["remote"]
+                key = remote_key(expected) or expected
+                if not REPO_KEY.fullmatch(key) or not (root / ".git").exists() or root in repositories:
+                    raise ValueError("Invalid repository")
+                repositories[root] = key.casefold()
+            links = conf.get("allowed_links", [])
+            if not isinstance(links, list):
+                raise TypeError("Invalid link list")
+            for link in links:
+                _url_parts(link)
+            board = conf.get("board_url")
+            if board is not None and (
+                _url_parts(board).hostname != "github.com"
+                or not re.fullmatch(r"/(?:users|orgs)/[A-Za-z0-9-]+/projects/[1-9][0-9]*", _url_parts(board).path)
+            ):
+                raise ValueError("Invalid board URL")
+            # The provider parses this section separately. Its authorization and field
+            # mapping still belong to the configuration the operator captured against.
+            github = json.dumps(conf.get("github"), sort_keys=True, default=str)
+        except FileNotFoundError:
+            raise TaskError("policy_missing", "Configure owner-controlled pm-flow/tasks.toml to enable tasks.") from None
+        except (OSError, KeyError, AttributeError, TypeError, ValueError):
+            raise TaskError("policy_config", "Invalid or untrusted task policy configuration.") from None
+        fingerprint = hashlib.sha256(repr((destination, personal_roots, excluded_roots, sorted(categories),
+                                           sorted(repositories.items()), tuple(links), board, github)).encode()).hexdigest()
+        return cls(destination, personal_roots, excluded_roots, frozenset(categories),
+                   repositories, tuple(links), board, fingerprint, conf.get("github"))
+
+    def _allowed_worktree(self, top: Path, common: Path) -> None:
+        allowed = {expected for root, expected in self.repositories.items()
+                   if read_common_dir(str(root)) == str(common)}
+        if len(allowed) != 1:
+            raise TaskError("excluded_context", "Repository identity is not authorized.")
+        stored = _git(top, "config", "--get-all", "remote.origin.url")
+        effective = _git(top, "remote", "get-url", "--all", "origin")
+        for result in (stored, effective):
+            values = result.stdout.splitlines()
+            key = remote_key(values[0]) if len(values) == 1 else None
+            if result.returncode or not key or key.casefold() not in allowed:
+                raise TaskError("excluded_context", "Repository remote does not match the policy.")
+        if (
+            top in self.repositories and common == top / ".git"
+            and stat.S_ISDIR(common.lstat().st_mode)
+            and not any(os.path.lexists(common / marker) for marker in ("commondir", "gitdir"))
+        ):
+            # Git already verified the explicitly configured main checkout and its physical admin directory.
+            return
+        registered = _git(top, "worktree", "list", "--porcelain", "-z")
+        if registered.returncode or f"worktree {top}" not in registered.stdout.split("\0"):
+            raise TaskError("excluded_context", "Worktree is not registered for the allowed repository.")
+
+    def context(
+        self, cwd: str | Path, *, category: str | None = None, targets: tuple[str | Path, ...] = (),
+    ) -> TaskContext:
+        try:
+            launch = Path(cwd).resolve(strict=True)
+            if not Path(cwd).is_absolute() or not launch.is_dir() or any(not str(target) for target in targets):
+                raise ValueError("Invalid target")
+            physical = [launch, *((launch / target).resolve(strict=False) for target in targets)]
+            if any(path.is_relative_to(root) for path in physical for root in self.excluded_roots):
+                raise TaskError("excluded_context", "An effective path is excluded by the policy.")
+            origins = {}
+            for path in physical:
+                directory = next(parent for parent in (path, *path.parents) if parent.is_dir())
+                if directory not in origins:
+                    origins[directory] = _worktree(directory)
+            locations = set(origins.values())
+            if len(locations) != 1:
+                raise TaskError("excluded_context", "The launch and target paths have different contexts.")
+            worktree = locations.pop()
+            if worktree:
+                if category:
+                    raise TaskError("category_in_repo", "Use the repository context for tasks in a worktree.")
+                top, common = worktree
+                if any(os.path.lexists(parent / ".git") for directory in origins
+                       for parent in (directory, *directory.parents)
+                       if parent != top and parent.is_relative_to(top)):
+                    raise TaskError("unknown_context", "An effective path has an unresolved Git worktree.")
+                self._allowed_worktree(top, common)
+                scope = f"repo:{common}"
+                context_id = f"{self.fingerprint}:{top}:{_directory_identity(top)}:{_directory_identity(common)}"
+            else:
+                if not category or category not in self.categories:
+                    raise TaskError("category_required", "A task without a repo requires an explicit personal category.")
+                roots = [root for root in self.personal_roots if all(path.is_relative_to(root) for path in physical)]
+                if not roots:
+                    raise TaskError("excluded_context", "The launch and target paths are outside the personal roots.")
+                root = max(roots, key=lambda root: len(root.parts))
+                if any(os.path.lexists(parent / ".git") for directory in origins
+                       for parent in (directory, *directory.parents) if parent.is_relative_to(root)):
+                    raise TaskError("unknown_context", "An effective path has an unresolved Git worktree.")
+                top = None
+                scope = f"category:{category}"
+                context_id = f"{self.fingerprint}:{scope}:{root}:{_directory_identity(root)}"
+            origin = QueueOrigin(str(launch), category, _directory_identity(launch), self.fingerprint)
+        except (OSError, StopIteration, ValueError, RuntimeError):
+            raise TaskError("unknown_context", "Could not determine the effective task context.") from None
+        return TaskContext("personal", self.destination, scope, context_id, launch, top, category, origin)
+
+    def authorize_queued_task(self, operation: dict[str, object]) -> TaskContext:
+        """Re-resolve local outbox provenance under a freshly loaded policy before dispatch."""
+        cwd = operation.get("origin_cwd")
+        category = operation.get("origin_category")
+        if (operation.get("policy_fingerprint") != self.fingerprint or not isinstance(cwd, str)
+                or (category is not None and not isinstance(category, str))):
+            raise TaskError("queued_context_revoked", "Queued task provenance is missing or its policy changed.")
+        try:
+            current = self.context(cwd, category=category)
+        except TaskError:
+            raise TaskError("queued_context_revoked", "The queued task context is no longer authorized.") from None
+        expected = {
+            **current.store_args(), "origin_cwd": current.origin.cwd,
+            "origin_category": current.origin.category, "origin_identity": current.origin.directory_identity,
+        }
+        if any(operation.get(key) != value for key, value in expected.items()):
+            raise TaskError("queued_context_revoked", "The physical queued task context changed.")
+        return current
+
+    def _github_repo(self, value: str) -> tuple[str, str] | None:
+        parts = _url_parts(value)
+        if parts.hostname != "github.com":
+            return None
+        segments = parts.path.split("/")
+        if len(segments) < 3:
+            return None
+        repo = "github.com/" + "/".join(segments[1:3])
+        if repo.casefold() not in self.repositories.values():
+            return None
+        return repo.casefold(), "/" + "/".join(segments[3:])
+
+    def issue_url(self, value: str, context: TaskContext | None = None) -> str:
+        try:
+            result = self._github_repo(value)
+            if result and ISSUE_PATH.fullmatch(result[1]):
+                if context and context.repo_root:
+                    common = context.scope.removeprefix("repo:")
+                    if not any(expected == result[0] and read_common_dir(str(root)) == common
+                               for root, expected in self.repositories.items()):
+                        raise ValueError("Issue from another repository")
+                return f"https://{result[0]}{result[1]}"
+        except ValueError:
+            pass
+        raise TaskError("unsafe_link", "Use an issue URL from the authorized repository.")
+
+    def text(self, field: str, value: str) -> str:
+        value = value.strip()
+        max_size = 160 if field == "title" else 1024
+        if (not value or len(value) > max_size
+                or any(unicodedata.category(char).startswith("C") and char not in "\n\t" for char in value)
+                or CREDENTIAL.search(value)):
+            raise TaskError("unsafe_content", f"Invalid or sensitive content for field {field}.")
+
+        def replace_link(match: re.Match[str]) -> str:
+            link = match.group().rstrip(".,")
+            try:
+                _url_parts(link)
+                if self._github_repo(link) or any(
+                    link == allowed or link.startswith(allowed.rstrip("/") + "/")
+                    for allowed in self.allowed_links
+                ):
+                    return "link"
+            except ValueError:
+                pass
+            raise TaskError("unsafe_link", "A task contains a URL outside the explicit allowlist.")
+
+        if ABSOLUTE_PATH.search(URL.sub(replace_link, value)):
+            raise TaskError("unsafe_content", f"Local paths are excluded from field {field}.")
+        return value
+
+    def validate_snapshot(self, payload: dict) -> None:
+        """Recheck the queue's outbound text and issue URL under the current policy."""
+        for field in TEXT_FIELDS:
+            value = payload.get(field)
+            if value or (value is not None and not isinstance(value, str)):
+                if not isinstance(value, str):
+                    raise TaskError("unsafe_content", "Task payload fields must be text.")
+                self.text(field, value)
+        if payload.get("issue_url"):
+            if not isinstance(payload["issue_url"], str):
+                raise TaskError("unsafe_link", "Task issue URL must be text.")
+            self.issue_url(payload["issue_url"])
