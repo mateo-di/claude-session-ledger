@@ -206,7 +206,7 @@ class TaskPolicyTest(unittest.TestCase):
             "--client", "agy", "--session", "shared-session",
         )["task"]
         key = started["task_key"]
-        for client in ("gemini", "cursor", "omp", "pi", "copilot"):
+        for client in ("gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok"):
             with self.subTest(client=client):
                 execution = ("--client", client, "--session", "shared-session")
                 self.assertIsNone(self.cli("status", *execution)["task"])

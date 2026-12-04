@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks":[{"type":"command","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client grok --enforce","timeout":5}]}],
+    "UserPromptSubmit": [{"hooks":[{"type":"command","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client grok --enforce","timeout":5}]}],
+    "PreToolUse": [{"matcher":"Edit|Write|edit_file|write_file|replace|apply_patch","hooks":[{"type":"command","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client grok --enforce","timeout":5}]}],
+    "Stop": [{"hooks":[{"type":"command","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client grok --enforce","timeout":5}]}]
+  }
+}

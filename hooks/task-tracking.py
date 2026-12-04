@@ -33,17 +33,23 @@ NATIVE_EVENTS = {
                "subagentStart": "SubagentStart"},
     "gemini": {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit",
                "AfterAgent": "Stop", "SessionEnd": "Stop"},
+    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop"},
+    "qwen": {"SessionEnd": "Stop"},
 }
 NATIVE_WRITES = {
     "agy": ({"edit_file", "write_file"}, ("Path", "path")),
+    "amp": ({"native_edit"}, ()),
     "claude": ({"Edit", "Write"}, ("file_path",)),
     "copilot": ({"Edit", "Write"}, ("file_path", "path")),
     "cursor": ({"Edit", "Write", "StrReplace", "MultiEdit", "NotebookEdit", "edit_file", "write_file"},
                ("file_path", "path", "target_file")),
     "gemini": ({"write_file", "replace"}, ("file_path", "path")),
+    "grok": ({"Edit", "Write", "edit_file", "write_file", "replace", "apply_patch"},
+             ("file_path", "filePath", "path")),
     "omp": ({"edit", "write"}, ("path", "file_path", "_path")),
     "opencode": ({"edit", "write"}, ("filePath", "path", "file_path")),
     "pi": ({"edit", "write"}, ("path",)),
+    "qwen": ({"write_file", "replace", "edit_file"}, ("file_path", "path")),
 }
 
 
@@ -63,6 +69,11 @@ def native_payload(client: str, payload: dict) -> dict:
         }
     elif client == "cursor":
         payload = {**payload, "session_id": payload.get("conversation_id", payload.get("session_id"))}
+    elif client == "grok":
+        native = payload.get("hookEventName")
+        payload = {"cwd": payload.get("cwd") or payload.get("workspaceRoot"),
+                   "session_id": payload.get("sessionId"), "tool_name": payload.get("toolName"),
+                   "tool_input": payload.get("toolInput"), "agent_id": payload.get("agentId")}
     roots = payload.get("workspace_roots")
     if not payload.get("cwd") and isinstance(roots, list) and len(roots) == 1:
         payload = {**payload, "cwd": roots[0]}
@@ -91,7 +102,7 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
     """None denotes an opaque route, an empty tuple denotes a malformed native edit."""
     tool = event.get("tool_name")
     payload = event.get("tool_input")
-    if tool == "apply_patch" and client in {"codex", "opencode"}:
+    if tool == "apply_patch" and client in {"codex", "grok", "opencode"}:
         if isinstance(payload, dict):
             payload = next(
                 (payload[key] for key in ("command", "input", "patchText", "patch") if key in payload),
@@ -118,8 +129,8 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
     if not isinstance(payload, dict):
         return ()
     values = [payload[key] for key in fields if key in payload]
-    if client == "omp" and tool == "edit" and "paths" in payload:
-        paths = payload["paths"]
+    if client == "amp" or (client == "omp" and tool == "edit" and "paths" in payload):
+        paths = payload.get("paths")
         if (not isinstance(paths, list) or not paths
                 or any(not isinstance(path, str) or not path for path in paths)
                 or any(value not in paths for value in values)):
@@ -141,10 +152,10 @@ def _previous(store: TaskStore, execution: Execution | None) -> dict | None:
 def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     reason = value.get("reason")
     context = value.get("context")
-    if client in {"omp", "opencode", "pi"}:
+    if client in {"amp", "omp", "opencode", "pi"}:
         return value
     if value.get("decision") == "blocked" and enforce:
-        if client in {"agy", "gemini"}:
+        if client in {"agy", "gemini", "grok"}:
             return {"decision": "deny", "reason": reason}
         if client == "cursor":
             return {"permission": "deny", "user_message": reason, "agent_message": reason}
@@ -162,6 +173,11 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
         return {}
     if client == "cursor":
         return {"additional_context": context} if context else {}
+    if client == "grok":
+        return {}
+    if client == "qwen" and value.get("route") == "native_edit" and value.get("decision") == "allow":
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                      "permissionDecisionReason": "The current PM task is in progress."}}
     if context:
         return {"hookSpecificOutput": {
             "hookEventName": native.get("hook_event_name") if client == "gemini" else value["event"],
@@ -170,13 +186,18 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     return {"systemMessage": reason} if reason and value.get("visible") else {}
 
 
+def _execution_options(execution: Execution) -> str:
+    options = f"--client {execution.client} --session {execution.session_id}"
+    if execution.execution_id != execution.session_id:
+        options += f" --execution {execution.execution_id}"
+    return options
+
+
 def _summary(binding: dict | None, execution: Execution | None) -> str:
     rule = "PM Flow: reuse the task for the same outcome. Search or capture before starting a new outcome."
     if not execution:
         return f"{rule}\n{UNKNOWN_ID}"
-    options = f"--client {execution.client} --session {execution.session_id}"
-    if execution.execution_id != execution.session_id:
-        options += f" --execution {execution.execution_id}"
+    options = _execution_options(execution)
     rule += (f"\nUse pm-scaffold.py task status {options}. Pass the same options to start, resume or update."
              " Record progress, next action or a blocker before ending work on the task.")
     if binding:
@@ -266,9 +287,10 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             return {"decision": "observe", "route": "identity_unverified"}
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}
 
-    reason = "No durable PM task is linked. Run pm-scaffold.py task start or resume before editing."
     if not execution:
         return {"decision": "observe", "route": "identity_unverified", "reason": UNKNOWN_ID, "visible": True}
+    reason = ("No durable PM task is linked. Run pm-scaffold.py task start or resume before editing. "
+              f"Use {_execution_options(execution)}.")
     if not targets:
         reason = "The native edit's effective target could not be verified."
     elif not target_verified:
@@ -307,6 +329,8 @@ def main() -> None:
     parser.add_argument("--enforce", action="store_true")
     args = parser.parse_args()
     if any(os.environ.get(key) for key in ("PM_HEADLESS", "CONFIG_DRIFT_REVIEW_CHILD", "CLAUDE_AUTO_TITLE_INTERNAL")):
+        return
+    if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
         return
     try:
         native = json.load(sys.stdin)

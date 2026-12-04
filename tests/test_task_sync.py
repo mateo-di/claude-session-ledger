@@ -484,7 +484,7 @@ class TaskSyncTest(unittest.TestCase):
         })
 
     def test_hook_diagnostics_report_additional_clients(self):
-        clients = ("agy", "gemini", "cursor", "omp", "pi", "copilot")
+        clients = ("agy", "gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok")
         for client in clients:
             (self.root / f"task-hook-{client}.json").write_text(json.dumps({
                 "seen_at": 100, "event": "Stop", "decision": "observe",
