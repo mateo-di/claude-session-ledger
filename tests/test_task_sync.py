@@ -484,7 +484,8 @@ class TaskSyncTest(unittest.TestCase):
         })
 
     def test_hook_diagnostics_report_additional_clients(self):
-        for client in ("agy", "gemini", "cursor", "omp"):
+        clients = ("agy", "gemini", "cursor", "omp", "pi", "copilot")
+        for client in clients:
             (self.root / f"task-hook-{client}.json").write_text(json.dumps({
                 "seen_at": 100, "event": "Stop", "decision": "observe",
                 "route": "unbound_checkpoint", "enabled": True,
@@ -494,7 +495,7 @@ class TaskSyncTest(unittest.TestCase):
             }))
         with patch.dict(os.environ, {"PM_FLOW_DATA": str(self.root)}):
             report = _hook_observations("enforce")
-        for client in ("agy", "gemini", "cursor", "omp"):
+        for client in clients:
             with self.subTest(client=client):
                 self.assertEqual(report[client], {
                     "status": "observed", "seen_at": 100, "event": "Stop", "decision": "observe",

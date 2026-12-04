@@ -37,11 +37,13 @@ NATIVE_EVENTS = {
 NATIVE_WRITES = {
     "agy": ({"edit_file", "write_file"}, ("Path", "path")),
     "claude": ({"Edit", "Write"}, ("file_path",)),
+    "copilot": ({"Edit", "Write"}, ("file_path", "path")),
     "cursor": ({"Edit", "Write", "StrReplace", "MultiEdit", "NotebookEdit", "edit_file", "write_file"},
                ("file_path", "path", "target_file")),
     "gemini": ({"write_file", "replace"}, ("file_path", "path")),
     "omp": ({"edit", "write"}, ("path", "file_path", "_path")),
     "opencode": ({"edit", "write"}, ("filePath", "path", "file_path")),
+    "pi": ({"edit", "write"}, ("path",)),
 }
 
 
@@ -139,13 +141,13 @@ def _previous(store: TaskStore, execution: Execution | None) -> dict | None:
 def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     reason = value.get("reason")
     context = value.get("context")
-    if client in {"omp", "opencode"}:
+    if client in {"omp", "opencode", "pi"}:
         return value
     if value.get("decision") == "blocked" and enforce:
         if client in {"agy", "gemini"}:
             return {"decision": "deny", "reason": reason}
         if client == "cursor":
-            return {"permission": "deny", "userMessage": reason, "agentMessage": reason}
+            return {"permission": "deny", "user_message": reason, "agent_message": reason}
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": reason,
@@ -159,7 +161,7 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
             return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
         return {}
     if client == "cursor":
-        return {"additional_context": context} if context and value["event"] == "SessionStart" else {}
+        return {"additional_context": context} if context else {}
     if context:
         return {"hookSpecificOutput": {
             "hookEventName": native.get("hook_event_name") if client == "gemini" else value["event"],
@@ -219,6 +221,12 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 "decision": "blocked", "route": "changed_context",
                 "reason": "Effective work scope changed. Start a session in the target scope before editing.",
             }
+        if exc.code == "unknown_context" and targets is not None and enforce:
+            physical = Path(cwd).resolve()
+            if (any(physical.is_relative_to(root) for root in policy.repositories)
+                    and not any(physical.is_relative_to(root) for root in policy.excluded_roots)):
+                return {"decision": "blocked", "route": "unknown_context",
+                        "reason": "PM Flow could not verify this worktree. Retry after Git identity is available."}
         if exc.code == "category_required":
             for candidate in sorted(policy.categories):
                 try:

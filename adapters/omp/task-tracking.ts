@@ -13,9 +13,9 @@ type Event = { reason?: string; toolName?: string; input?: Record<string, unknow
 type Result = { context?: string; decision?: string; reason?: string }
 type Extension = { on(event: string, handler: (event: Event, context: Context) => unknown): void }
 
-export function registerTaskTracking(pi: Extension, enforce: boolean): void {
+export function registerTaskTracking(pi: Extension, enforce: boolean, client: "omp" | "pi" = "omp"): void {
   function evaluate(kind: string, ctx: Context, event?: Event): Result {
-    const args = ["-I", script, "--client", "omp"]
+    const args = ["-I", script, "--client", client]
     if (enforce) args.push("--enforce")
     const result = spawnSync("python3", args, {
       input: JSON.stringify({
@@ -28,7 +28,7 @@ export function registerTaskTracking(pi: Extension, enforce: boolean): void {
         tool_input: event?.input,
       }),
       encoding: "utf8",
-      timeout: 1500,
+      timeout: 4000,
       maxBuffer: 16384,
     })
     if (result.status !== 0 || !result.stdout) return {}

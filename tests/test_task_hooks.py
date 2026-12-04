@@ -57,6 +57,9 @@ class TaskHooksTest(unittest.TestCase):
         tool, inputs = native_tools[client]
         payload = {"hook_event_name": "PreToolUse", "cwd": str(self.repo), "session_id": "fixture-session",
                    "tool_name": tool, "tool_input": inputs, **overrides}
+        return self.run_payload(client, payload, enforce=enforce)
+
+    def run_payload(self, client, payload, *, enforce=True):
         argv = [sys.executable, "-I", str(HOOK), "--client", client]
         if enforce:
             argv.append("--enforce")
@@ -97,6 +100,57 @@ class TaskHooksTest(unittest.TestCase):
                     client, "fixture-session", "fixture-session",
                 ))
                 self.assertFalse(self.denied(self.run_hook(client)))
+
+    def test_additional_native_hooks_gate_edits_and_report_checkpoints(self):
+        session = "fixture-session"
+        common = {"session_id": session, "cwd": str(self.repo)}
+        cases = {
+            "agy": (
+                {"conversationId": session, "workspacePaths": [str(self.repo)]},
+                "hookEventName", "SessionStart", "PreToolUse", "Stop",
+                {"toolCall": {"name": "write_file", "args": {"Path": "safe.txt"}}},
+                "decision", "deny", {"decision": "allow"},
+            ),
+            "gemini": (
+                common, "hook_event_name", "SessionStart", "BeforeTool", "AfterAgent",
+                {"tool_name": "write_file", "tool_input": {"file_path": "safe.txt"}},
+                "decision", "deny", {},
+            ),
+            "cursor": (
+                {"conversation_id": session, "workspace_roots": [str(self.repo)]},
+                "hook_event_name", "sessionStart", "preToolUse", "stop",
+                {"tool_name": "Write", "tool_input": {"file_path": "safe.txt"}},
+                "permission", "deny", {},
+            ),
+            "omp": (
+                common, "hook_event_name", "SessionStart", "PreToolUse", "Stop",
+                {"tool_name": "write", "tool_input": {"path": "safe.txt"}},
+                "decision", "blocked", {"decision": "allow", "route": "native_edit"},
+            ),
+        }
+        key = self.capture("codex")
+        for client, (identity, event, start, edit, stop, tool, decision, denial, allowed) in cases.items():
+            with self.subTest(client=client):
+                edit_payload = {**identity, event: edit, **tool}
+                stop_payload = {**identity, event: stop}
+                heartbeat = self.data / f"task-hook-{client}.json"
+                self.run_payload(client, {**identity, event: start})
+                self.assertEqual(json.loads(heartbeat.read_text())["route"], "unbound")
+
+                self.assertEqual(self.run_payload(client, edit_payload)[decision], denial)
+                self.run_payload(client, stop_payload)
+                self.assertEqual(json.loads(heartbeat.read_text())["route"], "unbound_checkpoint")
+
+                execution = Execution(client, session, session)
+                self.store.resume(key, **self.context.store_args(), execution=execution)
+                if client == "omp":
+                    allowed = {**allowed, "task_key": key}
+                self.assertEqual(self.run_payload(client, edit_payload), allowed)
+                self.assertEqual(json.loads(heartbeat.read_text())["decision"], "allow")
+
+                self.run_payload(client, stop_payload)
+                observation = json.loads(heartbeat.read_text())
+                self.assertEqual((observation["event"], observation["route"]), ("Stop", "checkpoint"))
 
     def test_worker_keeps_its_original_task_after_the_parent_switches_tasks(self):
         first = self.capture("claude")

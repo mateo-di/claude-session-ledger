@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "hooks": {
+    "SessionStart": [{"type": "command", "bash": "python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client copilot --enforce", "timeoutSec": 5}],
+    "UserPromptSubmit": [{"type": "command", "bash": "python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client copilot --enforce", "timeoutSec": 5}],
+    "PreToolUse": [{"type": "command", "matcher": "Edit|Write", "bash": "python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client copilot --enforce", "timeoutSec": 5}],
+    "Stop": [{"type": "command", "bash": "python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client copilot --enforce", "timeoutSec": 5}]
+  }
+}

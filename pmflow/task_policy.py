@@ -79,10 +79,11 @@ def _read_config(path: Path) -> dict:
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    # Allow for scheduling delays while keeping each of the hook's Git checks below one second.
     try:
         return subprocess.run(
             ["git", "-c", "safe.bareRepository=explicit", "-C", str(cwd), *args],
-            capture_output=True, text=True, timeout=0.20, env=env, check=False,
+            capture_output=True, text=True, timeout=0.60, env=env, check=False,
         )
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         raise TaskError("unknown_context", "Could not verify Git repository identity.") from None

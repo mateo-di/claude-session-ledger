@@ -15,7 +15,7 @@ from pmflow.task_policy import IDENTIFIER, TEXT_FIELDS, TaskContext, TaskPolicy
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
 from pmflow.task_sync import TaskSync
 
-HOOK_CLIENTS = ("codex", "claude", "opencode", "agy", "gemini", "cursor", "omp")
+HOOK_CLIENTS = ("codex", "claude", "opencode", "agy", "gemini", "cursor", "omp", "pi", "copilot")
 CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStart", "Stop")
