@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks":[{"type":"command","name":"pm-task-tracking","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client qwen --enforce","timeout":5000}]}],
+    "UserPromptSubmit": [{"hooks":[{"type":"command","name":"pm-task-tracking","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client qwen --enforce","timeout":5000}]}],
+    "PreToolUse": [{"matcher":"write_file|replace|edit_file","hooks":[{"type":"command","name":"pm-task-tracking","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client qwen --enforce","timeout":5000}]}],
+    "Stop": [{"hooks":[{"type":"command","name":"pm-task-tracking","command":"python3 -I \"$HOME/.local/share/dotfiles-plugins/claude-session-ledger-pilot/hooks/task-tracking.py\" --client qwen --enforce","timeout":5000}]}]
+  }
+}

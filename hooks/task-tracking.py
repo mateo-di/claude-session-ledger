@@ -13,10 +13,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pmflow import paths, state
+from pmflow.task_cli import HOOK_CLIENTS
 from pmflow.task_policy import IDENTIFIER, TaskPolicy, _config_path
 from pmflow.task_store import Execution, TaskError, TaskStore
 
-CLIENTS = ("codex", "claude", "opencode")
 PATCH_PREFIXES = (
     "*** Add File: ",
     "*** Delete File: ",
@@ -26,6 +26,66 @@ PATCH_PREFIXES = (
 CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit"}
 HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"}
 UNKNOWN_ID = "Native execution identity is unavailable. Check the PM Task integration status."
+NATIVE_EVENTS = {
+    "agy": {"PreInvocation": "UserPromptSubmit"},
+    "copilot": {"SessionEnd": "Stop"},
+    "cursor": {"sessionStart": "SessionStart", "preToolUse": "PreToolUse",
+               "beforeSubmitPrompt": "UserPromptSubmit", "stop": "Stop", "sessionEnd": "Stop",
+               "subagentStart": "SubagentStart"},
+    "gemini": {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit",
+               "AfterAgent": "Stop", "SessionEnd": "Stop"},
+    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop", "session_start": "SessionStart",
+             "user_prompt_submit": "UserPromptSubmit", "pre_tool_use": "PreToolUse",
+             "stop": "Stop", "stop_failure": "Stop", "session_end": "Stop"},
+    "qwen": {"SessionEnd": "Stop"},
+}
+NATIVE_WRITES = {
+    "agy": ({"edit_file", "write_file"}, ("Path", "path")),
+    "amp": ({"native_edit"}, ()),
+    "claude": ({"Edit", "Write"}, ("file_path",)),
+    "copilot": ({"Edit", "Write"}, ("file_path", "path")),
+    "cursor": ({"Edit", "Write", "StrReplace", "MultiEdit", "NotebookEdit", "edit_file", "write_file"},
+               ("file_path", "path", "target_file")),
+    "gemini": ({"write_file", "replace"}, ("file_path", "path")),
+    "grok": ({"Edit", "Write", "edit", "write", "edit_file", "write_file", "replace",
+              "search_replace", "hashline_edit", "apply_patch"},
+             ("file_path", "filePath", "path")),
+    "omp": ({"edit", "write", "ast_edit"}, ("path", "file_path", "_path")),
+    "opencode": ({"edit", "write"}, ("filePath", "path", "file_path")),
+    "pi": ({"edit", "write"}, ("path",)),
+    "qwen": ({"write_file", "replace", "edit_file"}, ("file_path", "path")),
+}
+
+
+def native_payload(client: str, payload: dict) -> dict:
+    if client not in NATIVE_EVENTS:
+        return payload
+    native = payload.get("hook_event_name")
+    if client == "agy":
+        native = payload.get("hookEventName")
+        tool = payload.get("toolCall")
+        tool = tool if isinstance(tool, dict) else {}
+        payload = {
+            "cwd": payload.get("cwd"), "workspace_roots": payload.get("workspacePaths"),
+            "session_id": payload.get("conversationId"), "agent_id": payload.get("agentId"),
+            "is_subagent": payload.get("isSubagent") or bool(payload.get("parentConversationId")),
+            "tool_name": tool.get("name"), "tool_input": tool.get("args"),
+        }
+    elif client == "cursor":
+        payload = {**payload, "session_id": payload.get("conversation_id", payload.get("session_id"))}
+    elif client == "grok":
+        native = native or payload.get("hookEventName")
+        payload = {"cwd": payload.get("cwd") or payload.get("workspaceRoot"),
+                   "session_id": payload.get("sessionId"), "tool_name": payload.get("toolName"),
+                   "tool_input": payload.get("toolInput"), "agent_id": payload.get("agentId")}
+    roots = payload.get("workspace_roots")
+    if not payload.get("cwd") and isinstance(roots, list) and len(roots) == 1:
+        payload = {**payload, "cwd": roots[0]}
+    return {
+        **payload,
+        "hook_event_name": NATIVE_EVENTS[client].get(native, native) if isinstance(native, str) else None,
+        "agent_id": payload.get("agent_id") or payload.get("subagent_id"),
+    }
 
 
 def _identifier(value: object) -> bool:
@@ -46,7 +106,12 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
     """None denotes an opaque route, an empty tuple denotes a malformed native edit."""
     tool = event.get("tool_name")
     payload = event.get("tool_input")
-    if tool == "apply_patch" and client in {"codex", "opencode"}:
+    copilot_patch = client == "copilot" and tool == "Edit" and (
+        isinstance(payload, str) or isinstance(payload, dict) and (
+            "patch" in payload or str(payload.get("input", "")).startswith("*** Begin Patch")
+        )
+    )
+    if (tool == "apply_patch" and client in {"codex", "grok", "opencode"}) or copilot_patch:
         if isinstance(payload, dict):
             payload = next(
                 (payload[key] for key in ("command", "input", "patchText", "patch") if key in payload),
@@ -67,15 +132,19 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
                 if line.startswith("*** ") and line != "*** End of File":
                     return ()
         return tuple(targets) if all(targets) else ()
-    matching = (client == "claude" and tool in {"Edit", "Write"}) or (
-        client == "opencode" and tool in {"edit", "write"}
-    )
-    if not matching:
+    tools, fields = NATIVE_WRITES.get(client, ((), ()))
+    if not isinstance(tool, str) or tool not in tools:
         return None
     if not isinstance(payload, dict):
         return ()
-    fields = ("file_path",) if client == "claude" else ("filePath", "path", "file_path")
     values = [payload[key] for key in fields if key in payload]
+    if client == "amp" or (client == "omp" and "paths" in payload):
+        paths = payload.get("paths")
+        if (not isinstance(paths, list) or not paths
+                or any(not isinstance(path, str) or not path for path in paths)
+                or any(value not in paths for value in values)):
+            return ()
+        return tuple(paths)
     if len(values) != 1 or not isinstance(values[0], str) or not values[0]:
         return ()
     return (values[0],)
@@ -89,30 +158,58 @@ def _previous(store: TaskStore, execution: Execution | None) -> dict | None:
     return dict(row) if row else None
 
 
-def _outcome(client: str, value: dict, enforce: bool) -> dict:
+def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     reason = value.get("reason")
-    if client == "opencode":
+    context = value.get("context")
+    if client in {"amp", "omp", "opencode", "pi"}:
         return value
+    if client == "copilot":
+        if value.get("decision") == "blocked" and enforce:
+            return {"permissionDecision": "deny", "permissionDecisionReason": reason}
+        return {"additionalContext": context} if context and value["event"] == "SessionStart" else {}
     if value.get("decision") == "blocked" and enforce:
+        if client in {"agy", "gemini", "grok"}:
+            return {"decision": "deny", "reason": reason}
+        if client == "cursor":
+            return {"permission": "deny", "user_message": reason, "agent_message": reason}
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": reason,
         }}
-    if value.get("context"):
+    if client == "agy":
+        if native.get("hookEventName") == "PreToolUse":
+            return {}
+        if native.get("hookEventName") == "Stop":
+            return {"decision": "stop"}
+        if context and (value["event"] == "SessionStart" or native.get("invocationNum") == 0):
+            return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+        return {}
+    if client == "cursor":
+        return {"additional_context": context} if context else {}
+    if client == "grok":
+        return {}
+    if context:
         return {"hookSpecificOutput": {
-            "hookEventName": value["event"], "additionalContext": value["context"],
+            "hookEventName": native.get("hook_event_name") if client == "gemini" else value["event"],
+            "additionalContext": context,
         }}
     return {"systemMessage": reason} if reason and value.get("visible") else {}
+
+
+def _execution_options(execution: Execution) -> str:
+    options = f"--client {execution.client} --session {execution.session_id}"
+    if execution.execution_id != execution.session_id:
+        options += f" --execution {execution.execution_id}"
+    return options
 
 
 def _summary(binding: dict | None, execution: Execution | None) -> str:
     rule = "PM Flow: reuse the task for the same outcome. Search or capture before starting a new outcome."
     if not execution:
         return f"{rule}\n{UNKNOWN_ID}"
-    options = f"--client {execution.client} --session {execution.session_id}"
-    if execution.execution_id != execution.session_id:
-        options += f" --execution {execution.execution_id}"
-    rule += f"\nUse pm-scaffold.py task status {options}. Pass the same options to start, resume or update."
+    options = _execution_options(execution)
+    rule += (f"\nUse pm-scaffold.py task status {options}. Pass the same options to start, resume or update."
+             " Record progress, next action or a blocker before ending work on the task.")
     if binding:
         return f"{rule}\nBound task: {binding['task_key']} ({binding['state']})."
     return f"{rule}\nThis execution has no task. Bind a task before a covered edit."
@@ -155,6 +252,12 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 "decision": "blocked", "route": "changed_context",
                 "reason": "Effective work scope changed. Start a session in the target scope before editing.",
             }
+        if exc.code == "unknown_context" and targets is not None and enforce:
+            physical = Path(cwd).resolve()
+            if (any(physical.is_relative_to(root) for root in policy.repositories)
+                    and not any(physical.is_relative_to(root) for root in policy.excluded_roots)):
+                return {"decision": "blocked", "route": "unknown_context",
+                        "reason": "PM Flow could not verify this worktree. Retry after Git identity is available."}
         if exc.code == "category_required":
             for candidate in sorted(policy.categories):
                 try:
@@ -194,9 +297,10 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             return {"decision": "observe", "route": "identity_unverified"}
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}
 
-    reason = "No durable PM task is linked. Run pm-scaffold.py task start or resume before editing."
     if not execution:
         return {"decision": "observe", "route": "identity_unverified", "reason": UNKNOWN_ID, "visible": True}
+    reason = ("No durable PM task is linked. Run pm-scaffold.py task start or resume before editing. "
+              f"Use {_execution_options(execution)}.")
     if not targets:
         reason = "The native edit's effective target could not be verified."
     elif not target_verified:
@@ -231,17 +335,20 @@ def _record_unbound(client: str, execution: Execution, store: TaskStore) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", choices=CLIENTS, required=True)
+    parser.add_argument("--client", choices=HOOK_CLIENTS, required=True)
     parser.add_argument("--enforce", action="store_true")
     args = parser.parse_args()
     if any(os.environ.get(key) for key in ("PM_HEADLESS", "CONFIG_DRIFT_REVIEW_CHILD", "CLAUDE_AUTO_TITLE_INTERNAL")):
         return
+    if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
+        return
     try:
-        payload = json.load(sys.stdin)
+        native = json.load(sys.stdin)
     except (ValueError, UnicodeError):
         return
-    if not isinstance(payload, dict):
+    if not isinstance(native, dict):
         return
+    payload = native_payload(args.client, native)
     policy = None
     store = None
     try:
@@ -278,7 +385,7 @@ def main() -> None:
                 _record_unbound(args.client, execution, store)
     except (OSError, TaskError):
         print("PM Task integration could not record hook health.", file=sys.stderr)
-    print(json.dumps(_outcome(args.client, result, args.enforce), ensure_ascii=False))
+    print(json.dumps(_outcome(args.client, result, args.enforce, native), ensure_ascii=False))
 
 
 if __name__ == "__main__":

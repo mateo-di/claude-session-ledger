@@ -10,7 +10,7 @@ function evaluate(payload: object, enforce: boolean): Promise<Result> {
   return new Promise((resolve) => {
     const args = ["-I", script, "--client", "opencode"]
     if (enforce) args.push("--enforce")
-    const child = spawn("python3", args, { stdio: ["pipe", "pipe", "ignore"], timeout: 3000 })
+    const child = spawn("python3", args, { stdio: ["pipe", "pipe", "ignore"], timeout: 4000 })
     let output = ""
     child.stdout.setEncoding("utf8")
     child.stdout.on("data", (text: string) => {
