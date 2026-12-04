@@ -109,7 +109,7 @@ class TaskHooksTest(unittest.TestCase):
                 {"conversationId": session, "workspacePaths": [str(self.repo)]},
                 "hookEventName", "SessionStart", "PreToolUse", "Stop",
                 {"toolCall": {"name": "write_file", "args": {"Path": "safe.txt"}}},
-                "decision", "deny", {"decision": "allow"},
+                "decision", "deny", {},
             ),
             "gemini": (
                 common, "hook_event_name", "SessionStart", "BeforeTool", "AfterAgent",
@@ -135,10 +135,7 @@ class TaskHooksTest(unittest.TestCase):
             "qwen": (
                 common, "hook_event_name", "SessionStart", "PreToolUse", "SessionEnd",
                 {"tool_name": "write_file", "tool_input": {"file_path": "safe.txt"}},
-                "permissionDecision", "deny", {"hookSpecificOutput": {
-                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
-                    "permissionDecisionReason": "The current PM task is in progress.",
-                }},
+                "permissionDecision", "deny", {},
             ),
             "amp": (
                 common, "hook_event_name", "SessionStart", "PreToolUse", "Stop",

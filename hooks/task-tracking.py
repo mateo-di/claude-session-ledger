@@ -178,7 +178,7 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
         }}
     if client == "agy":
         if native.get("hookEventName") == "PreToolUse":
-            return {"decision": "allow"}
+            return {}
         if native.get("hookEventName") == "Stop":
             return {"decision": "stop"}
         if context and (value["event"] == "SessionStart" or native.get("invocationNum") == 0):
@@ -189,8 +189,7 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     if client == "grok":
         return {}
     if client == "qwen" and value.get("route") == "native_edit" and value.get("decision") == "allow":
-        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
-                                      "permissionDecisionReason": "The current PM task is in progress."}}
+        return {}
     if context:
         return {"hookSpecificOutput": {
             "hookEventName": native.get("hook_event_name") if client == "gemini" else value["event"],
