@@ -200,6 +200,23 @@ class TaskPolicyTest(unittest.TestCase):
         updated = self.cli("update", key, "--state", "in_review", "--evidence", "Resultado revisable")["task"]
         self.assertEqual(updated["state"], "in_review")
 
+    def test_additional_clients_can_start_resume_and_update_by_execution(self):
+        started = self.cli(
+            "start", "--title", "Diseñar la migración", "--next-step", "Medir rendimiento",
+            "--client", "agy", "--session", "shared-session",
+        )["task"]
+        key = started["task_key"]
+        for client in ("gemini", "cursor", "omp"):
+            with self.subTest(client=client):
+                execution = ("--client", client, "--session", "shared-session")
+                self.assertIsNone(self.cli("status", *execution)["task"])
+                self.assertEqual(self.cli("resume", key, *execution)["task"], started)
+                self.assertEqual(self.cli("status", *execution)["task"], started)
+        updated = self.cli(
+            "update", key, "--client", "omp", "--session", "shared-session", "--next-step", "Verificar migración",
+        )["task"]
+        self.assertEqual(updated["next_step"], "Verificar migración")
+
     def test_human_task_views_explain_blocked_state(self):
         key = self.cli("start", "--title", "Deploy integration", "--next-step", "Check access")["task"]["task_key"]
         blocked = self.cli(

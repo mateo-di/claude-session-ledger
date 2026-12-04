@@ -483,6 +483,25 @@ class TaskSyncTest(unittest.TestCase):
             "unbound_checkpoints": 0, "last_unbound_checkpoint_at": None,
         })
 
+    def test_hook_diagnostics_report_additional_clients(self):
+        for client in ("agy", "gemini", "cursor", "omp"):
+            (self.root / f"task-hook-{client}.json").write_text(json.dumps({
+                "seen_at": 100, "event": "Stop", "decision": "observe",
+                "route": "unbound_checkpoint", "enabled": True,
+            }))
+            (self.root / f"task-hook-omissions-{client}.json").write_text(json.dumps({
+                "checkpoints": [{"seen_at": 100, "execution": "1" * 64}],
+            }))
+        with patch.dict(os.environ, {"PM_FLOW_DATA": str(self.root)}):
+            report = _hook_observations("enforce")
+        for client in ("agy", "gemini", "cursor", "omp"):
+            with self.subTest(client=client):
+                self.assertEqual(report[client], {
+                    "status": "observed", "seen_at": 100, "event": "Stop", "decision": "observe",
+                    "route": "unbound_checkpoint", "enabled": True, "effective_mode": "enforce",
+                    "unbound_checkpoints": 1, "last_unbound_checkpoint_at": 100,
+                })
+
     def test_latest_revision_fences_late_create_response_and_reuses_item(self):
         task = self.capture()
         self.mode("manual")

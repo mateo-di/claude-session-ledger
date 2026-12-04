@@ -15,7 +15,8 @@ from pmflow.task_policy import IDENTIFIER, TEXT_FIELDS, TaskContext, TaskPolicy
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
 from pmflow.task_sync import TaskSync
 
-CLIENTS = ("claude", "codex", "opencode", "herdr")
+HOOK_CLIENTS = ("codex", "claude", "opencode", "agy", "gemini", "cursor", "omp")
+CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStart", "Stop")
 HOOK_ROUTES = (
@@ -65,7 +66,7 @@ def _checkpoint_counts(path: Path) -> dict:
 def _hook_observations(hook_mode: str) -> dict:
     result = {}
     data_dir = paths.data_dir()
-    for client in ("codex", "claude", "opencode"):
+    for client in HOOK_CLIENTS:
         path = data_dir / f"task-hook-{client}.json"
         try:
             observation = _read_hook_json(path, 4096)
