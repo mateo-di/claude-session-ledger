@@ -188,8 +188,6 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
         return {"additional_context": context} if context else {}
     if client == "grok":
         return {}
-    if client == "qwen" and value.get("route") == "native_edit" and value.get("decision") == "allow":
-        return {}
     if context:
         return {"hookSpecificOutput": {
             "hookEventName": native.get("hook_event_name") if client == "gemini" else value["event"],
