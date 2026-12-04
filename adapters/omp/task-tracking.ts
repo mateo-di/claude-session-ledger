@@ -45,7 +45,7 @@ export function registerTaskTracking(pi: Extension, enforce: boolean, client: "o
     if (context) return { message: { customType: "pm-task-tracking", content: context, display: false } }
   })
   pi.on("tool_call", (event, ctx) => {
-    if (event.toolName !== "edit" && event.toolName !== "write") return
+    if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") return
     const result = evaluate("PreToolUse", ctx, event)
     if (result.decision === "blocked") return { block: true, reason: result.reason }
   })

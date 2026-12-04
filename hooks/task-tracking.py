@@ -28,12 +28,15 @@ HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"}
 UNKNOWN_ID = "Native execution identity is unavailable. Check the PM Task integration status."
 NATIVE_EVENTS = {
     "agy": {"PreInvocation": "UserPromptSubmit"},
+    "copilot": {"SessionEnd": "Stop"},
     "cursor": {"sessionStart": "SessionStart", "preToolUse": "PreToolUse",
                "beforeSubmitPrompt": "UserPromptSubmit", "stop": "Stop", "sessionEnd": "Stop",
                "subagentStart": "SubagentStart"},
     "gemini": {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit",
                "AfterAgent": "Stop", "SessionEnd": "Stop"},
-    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop"},
+    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop", "session_start": "SessionStart",
+             "user_prompt_submit": "UserPromptSubmit", "pre_tool_use": "PreToolUse",
+             "stop": "Stop", "stop_failure": "Stop", "session_end": "Stop"},
     "qwen": {"SessionEnd": "Stop"},
 }
 NATIVE_WRITES = {
@@ -44,9 +47,10 @@ NATIVE_WRITES = {
     "cursor": ({"Edit", "Write", "StrReplace", "MultiEdit", "NotebookEdit", "edit_file", "write_file"},
                ("file_path", "path", "target_file")),
     "gemini": ({"write_file", "replace"}, ("file_path", "path")),
-    "grok": ({"Edit", "Write", "edit_file", "write_file", "replace", "apply_patch"},
+    "grok": ({"Edit", "Write", "edit", "write", "edit_file", "write_file", "replace",
+              "search_replace", "hashline_edit", "apply_patch"},
              ("file_path", "filePath", "path")),
-    "omp": ({"edit", "write"}, ("path", "file_path", "_path")),
+    "omp": ({"edit", "write", "ast_edit"}, ("path", "file_path", "_path")),
     "opencode": ({"edit", "write"}, ("filePath", "path", "file_path")),
     "pi": ({"edit", "write"}, ("path",)),
     "qwen": ({"write_file", "replace", "edit_file"}, ("file_path", "path")),
@@ -70,7 +74,7 @@ def native_payload(client: str, payload: dict) -> dict:
     elif client == "cursor":
         payload = {**payload, "session_id": payload.get("conversation_id", payload.get("session_id"))}
     elif client == "grok":
-        native = payload.get("hookEventName")
+        native = native or payload.get("hookEventName")
         payload = {"cwd": payload.get("cwd") or payload.get("workspaceRoot"),
                    "session_id": payload.get("sessionId"), "tool_name": payload.get("toolName"),
                    "tool_input": payload.get("toolInput"), "agent_id": payload.get("agentId")}
@@ -102,7 +106,12 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
     """None denotes an opaque route, an empty tuple denotes a malformed native edit."""
     tool = event.get("tool_name")
     payload = event.get("tool_input")
-    if tool == "apply_patch" and client in {"codex", "grok", "opencode"}:
+    copilot_patch = client == "copilot" and tool == "Edit" and (
+        isinstance(payload, str) or isinstance(payload, dict) and (
+            "patch" in payload or str(payload.get("input", "")).startswith("*** Begin Patch")
+        )
+    )
+    if (tool == "apply_patch" and client in {"codex", "grok", "opencode"}) or copilot_patch:
         if isinstance(payload, dict):
             payload = next(
                 (payload[key] for key in ("command", "input", "patchText", "patch") if key in payload),
@@ -129,7 +138,7 @@ def tool_targets(client: str, event: dict) -> tuple[str, ...] | None:
     if not isinstance(payload, dict):
         return ()
     values = [payload[key] for key in fields if key in payload]
-    if client == "amp" or (client == "omp" and tool == "edit" and "paths" in payload):
+    if client == "amp" or (client == "omp" and "paths" in payload):
         paths = payload.get("paths")
         if (not isinstance(paths, list) or not paths
                 or any(not isinstance(path, str) or not path for path in paths)
@@ -154,6 +163,10 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     context = value.get("context")
     if client in {"amp", "omp", "opencode", "pi"}:
         return value
+    if client == "copilot":
+        if value.get("decision") == "blocked" and enforce:
+            return {"permissionDecision": "deny", "permissionDecisionReason": reason}
+        return {"additionalContext": context} if context and value["event"] == "SessionStart" else {}
     if value.get("decision") == "blocked" and enforce:
         if client in {"agy", "gemini", "grok"}:
             return {"decision": "deny", "reason": reason}

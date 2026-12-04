@@ -127,23 +127,55 @@ class TaskHooksTest(unittest.TestCase):
                 {"tool_name": "write", "tool_input": {"path": "safe.txt"}},
                 "decision", "blocked", {"decision": "allow", "route": "native_edit"},
             ),
+            "copilot": (
+                common, "hook_event_name", "SessionStart", "PreToolUse", "SessionEnd",
+                {"tool_name": "Write", "tool_input": {"file_path": "safe.txt"}},
+                "permissionDecision", "deny", {},
+            ),
+            "qwen": (
+                common, "hook_event_name", "SessionStart", "PreToolUse", "SessionEnd",
+                {"tool_name": "write_file", "tool_input": {"file_path": "safe.txt"}},
+                "permissionDecision", "deny", {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                    "permissionDecisionReason": "The current PM task is in progress.",
+                }},
+            ),
+            "amp": (
+                common, "hook_event_name", "SessionStart", "PreToolUse", "Stop",
+                {"tool_name": "native_edit", "tool_input": {"paths": ["safe.txt", "second.txt"]}},
+                "decision", "blocked", {"decision": "allow", "route": "native_edit"},
+            ),
+            "grok": (
+                {"sessionId": session, "workspaceRoot": str(self.repo)},
+                "hook_event_name", "SessionStart", "PreToolUse", "SessionEnd",
+                {"toolName": "search_replace", "toolInput": {"file_path": "safe.txt"}},
+                "decision", "deny", {},
+            ),
         }
         key = self.capture("codex")
         for client, (identity, event, start, edit, stop, tool, decision, denial, allowed) in cases.items():
             with self.subTest(client=client):
+                start_payload = {**identity, event: start}
                 edit_payload = {**identity, event: edit, **tool}
                 stop_payload = {**identity, event: stop}
+                if client == "grok":
+                    start_payload["hookEventName"] = "session_start"
+                    edit_payload["hookEventName"] = "pre_tool_use"
+                    stop_payload["hookEventName"] = "session_end"
                 heartbeat = self.data / f"task-hook-{client}.json"
-                self.run_payload(client, {**identity, event: start})
+                self.run_payload(client, start_payload)
                 self.assertEqual(json.loads(heartbeat.read_text())["route"], "unbound")
 
-                self.assertEqual(self.run_payload(client, edit_payload)[decision], denial)
+                denied = self.run_payload(client, edit_payload)
+                if client == "qwen":
+                    denied = denied["hookSpecificOutput"]
+                self.assertEqual(denied[decision], denial)
                 self.run_payload(client, stop_payload)
                 self.assertEqual(json.loads(heartbeat.read_text())["route"], "unbound_checkpoint")
 
                 execution = Execution(client, session, session)
                 self.store.resume(key, **self.context.store_args(), execution=execution)
-                if client == "omp":
+                if client in {"amp", "omp"}:
                     allowed = {**allowed, "task_key": key}
                 self.assertEqual(self.run_payload(client, edit_payload), allowed)
                 self.assertEqual(json.loads(heartbeat.read_text())["decision"], "allow")
