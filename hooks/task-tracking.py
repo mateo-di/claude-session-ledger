@@ -178,7 +178,7 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
         }}
     if client == "agy":
         if native.get("hookEventName") == "PreToolUse":
-            return {}
+            return {"decision": "ask"}
         if native.get("hookEventName") == "Stop":
             return {"decision": "stop"}
         if context and (value["event"] == "SessionStart" or native.get("invocationNum") == 0):
@@ -353,6 +353,8 @@ def main() -> None:
     store = None
     try:
         if not os.path.lexists(_config_path()):
+            if args.client == "agy" and native.get("hookEventName") == "PreToolUse":
+                print(json.dumps({"decision": "ask"}))
             return
         policy = TaskPolicy.load()
         store = TaskStore()

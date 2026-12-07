@@ -109,7 +109,7 @@ class TaskHooksTest(unittest.TestCase):
                 {"conversationId": session, "workspacePaths": [str(self.repo)]},
                 "hookEventName", "SessionStart", "PreToolUse", "Stop",
                 {"toolCall": {"name": "write_file", "args": {"Path": "safe.txt"}}},
-                "decision", "deny", {},
+                "decision", "deny", {"decision": "ask"},
             ),
             "gemini": (
                 common, "hook_event_name", "SessionStart", "BeforeTool", "AfterAgent",
@@ -265,3 +265,15 @@ class TaskHooksTest(unittest.TestCase):
             self.assertNotIn(private, heartbeat_text)
         self.assertEqual(heartbeat_path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(self.denied(self.run_hook("opencode")))
+
+    def test_agy_pretool_passthrough_always_emits_ask(self):
+        payload = {
+            "conversationId": "fixture-session",
+            "workspacePaths": [str(self.outside)],
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "write_file", "args": {"Path": str(self.outside / "note.txt")}},
+        }
+        self.assertEqual(self.run_payload("agy", payload), {"decision": "ask"})
+        self.assertEqual(self.run_payload("agy", payload, enforce=False), {"decision": "ask"})
+        (Path(self.env["XDG_CONFIG_HOME"]) / "pm-flow" / "tasks.toml").unlink()
+        self.assertEqual(self.run_payload("agy", payload), {"decision": "ask"})
