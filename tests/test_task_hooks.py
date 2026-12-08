@@ -317,7 +317,7 @@ class TaskHooksTest(unittest.TestCase):
         }
         result = self.run_raw("claude", payload, env={**self.env, "PM_HOOK_CAPTURE_DIR": str(captures)})
         self.assertEqual(result.returncode, 0, result.stderr)
-        files = sorted(captures.iterdir())
+        files = sorted(captures.glob("*.json"))
         self.assertEqual(len(files), 1)
         text = files[0].read_text()
         record = json.loads(text)

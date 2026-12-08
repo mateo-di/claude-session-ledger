@@ -80,7 +80,7 @@ class TestGuards(HookBase):
         out = self.hook({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(p)},
                         extra_env={"PM_HOOK_CAPTURE_DIR": str(directory)})
         self.assertIn("alpha", out)
-        files = sorted(directory.iterdir())
+        files = sorted(directory.glob("*.json"))
         self.assertEqual(len(files), 1)
         self.assertTrue(files[0].name.startswith("claude-pm-hook-SessionStart-"))
         record = json.loads(files[0].read_text())
