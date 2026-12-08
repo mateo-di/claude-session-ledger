@@ -20,8 +20,10 @@ class HookBase(Base):
         self.pid = self.fake_claude()
 
     def hook(self, payload, pid=None, extra_env=None):
-        # The journal worker the hook spawns must never reach a real model from a test.
-        env = dict(os.environ, CLAUDE_PID=str(pid or self.pid), PM_FLOW_CLAUDE="/bin/false", **(extra_env or {}))
+        # The journal worker the hook spawns must never reach a real model from a test, and an
+        # ambient capture directory must not record this suite's fixtures.
+        env = {key: value for key, value in os.environ.items() if key != "PM_HOOK_CAPTURE_DIR"}
+        env.update(CLAUDE_PID=str(pid or self.pid), PM_FLOW_CLAUDE="/bin/false", **(extra_env or {}))
         start = time.monotonic()
         out = subprocess.run([str(HOOK)], input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
         self.elapsed = time.monotonic() - start
@@ -71,6 +73,19 @@ class TestGuards(HookBase):
         out = self.hook({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(p)}, extra_env={"PM_DEPTH": "1"})
         self.assertEqual(out, "")
         self.assertIsNone(sessions.get_claim("s1"))
+
+    def test_capture_records_the_native_payload(self):
+        p = self.project("alpha")
+        directory = self.tmp / "captures"
+        out = self.hook({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(p)},
+                        extra_env={"PM_HOOK_CAPTURE_DIR": str(directory)})
+        self.assertIn("alpha", out)
+        files = sorted(directory.iterdir())
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].name.startswith("claude-pm-hook-SessionStart-"))
+        record = json.loads(files[0].read_text())
+        self.assertEqual((record["client"], record["entry"]), ("claude", "pm-hook"))
+        self.assertEqual(record["payload"]["hook_event_name"], "SessionStart")
 
     def test_bad_stdin_exits_zero_and_counts_error(self):
         env = dict(os.environ, CLAUDE_PID=str(self.pid))

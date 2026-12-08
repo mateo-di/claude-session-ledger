@@ -89,6 +89,10 @@ The companion managed configuration uses the personal `features.pmTaskTracking.e
 
 A verified native edit route can enforce a binding only when its individual `enforceCodex`, `enforceClaude` or `enforceOpenCode` flag and the CLI `--hook-mode enforce` are enabled. Use explicit capture for research and for routes whose execution or target cannot be correlated.
 
+## Capture a native payload
+
+Set `PM_HOOK_CAPTURE_DIR` to an absolute directory to record the native hook payloads. Capture is off by default. Each event writes one JSON file with the client, the entry point, a UTC timestamp, and the payload. Redaction keeps identifiers and paths, and it replaces every other string with `<redacted N chars>`. No prompt, command or file content reaches disk. Use a captured file as a test fixture. Headless children stop at the guard and capture nothing.
+
 ## Pause and recover
 
 Run `pm-scaffold.py task mode --sync-mode paused --hook-mode observe` from an allowed context. Pause waits on the writer's lock. Once the command confirms, another outbound attempt cannot start. Inspect `task queue --json` for the affected operation, latest attempt, and synchronization state. Keep the local task database and its queue together through cleanup or rollback.
