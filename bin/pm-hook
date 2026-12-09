@@ -15,19 +15,9 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
-# Children we or other hooks spawn (journal runs, auto-title, config-drift review)
-# must not track themselves as PM sessions.
-HEADLESS_VARS = ("PM_HEADLESS", "CLAUDE_AUTO_TITLE_INTERNAL", "CONFIG_DRIFT_REVIEW_CHILD")
+from pmflow import hookguard
+
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
-
-
-def headless() -> bool:
-    if any(os.environ.get(v, "") not in ("", "0") for v in HEADLESS_VARS):
-        return True
-    try:
-        return int(os.environ.get("PM_DEPTH") or 0) > 0
-    except ValueError:
-        return False
 
 
 def session_start(data: dict) -> None:
@@ -145,7 +135,7 @@ def _record(where: str, exc: BaseException) -> None:
 
 
 def main() -> None:
-    if headless():
+    if hookguard.headless():
         return
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -155,6 +145,7 @@ def main() -> None:
     if not isinstance(data, dict):
         _record("stdin", TypeError(f"payload is {type(data).__name__}, not an object"))
         return
+    hookguard.capture("claude", data, entry="pm-hook")
     handler = HANDLERS.get(data.get("hook_event_name"))
     if handler is None or not isinstance(data.get("session_id"), str) or not data["session_id"]:
         return

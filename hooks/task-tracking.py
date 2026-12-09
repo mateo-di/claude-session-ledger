@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pmflow import paths, state
+from pmflow import hookguard, paths, state
 from pmflow.task_cli import HOOK_CLIENTS
 from pmflow.task_policy import IDENTIFIER, TaskPolicy, _config_path
 from pmflow.task_store import Execution, TaskError, TaskStore
@@ -338,7 +338,7 @@ def main() -> None:
     parser.add_argument("--client", choices=HOOK_CLIENTS, required=True)
     parser.add_argument("--enforce", action="store_true")
     args = parser.parse_args()
-    if any(os.environ.get(key) for key in ("PM_HEADLESS", "CONFIG_DRIFT_REVIEW_CHILD", "CLAUDE_AUTO_TITLE_INTERNAL")):
+    if hookguard.headless():
         return
     if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
         return
@@ -348,6 +348,7 @@ def main() -> None:
         return
     if not isinstance(native, dict):
         return
+    hookguard.capture(args.client, native, entry="task-tracking")
     payload = native_payload(args.client, native)
     policy = None
     store = None

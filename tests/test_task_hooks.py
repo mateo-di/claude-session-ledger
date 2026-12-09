@@ -30,7 +30,8 @@ class TaskHooksTest(unittest.TestCase):
         self.env = {
             key: value for key, value in os.environ.items()
             if not key.startswith(("GIT_", "PM_TASK_"))
-            and key not in ("PM_HEADLESS", "CONFIG_DRIFT_REVIEW_CHILD", "CLAUDE_AUTO_TITLE_INTERNAL")
+            and key not in ("PM_HEADLESS", "CONFIG_DRIFT_REVIEW_CHILD", "CLAUDE_AUTO_TITLE_INTERNAL",
+                            "PM_DEPTH", "PM_HOOK_CAPTURE_DIR")
         }
         self.env.update(PM_FLOW_DATA=str(self.data), XDG_CONFIG_HOME=str(config.parent.parent))
         for args in (("init", "-q"), ("remote", "add", "origin", "https://github.com/example/project")):
@@ -58,6 +59,15 @@ class TaskHooksTest(unittest.TestCase):
         payload = {"hook_event_name": "PreToolUse", "cwd": str(self.repo), "session_id": "fixture-session",
                    "tool_name": tool, "tool_input": inputs, **overrides}
         return self.run_payload(client, payload, enforce=enforce)
+
+    def run_raw(self, client, payload, *, enforce=True, env=None):
+        argv = [sys.executable, "-I", str(HOOK), "--client", client]
+        if enforce:
+            argv.append("--enforce")
+        return subprocess.run(
+            argv, input=json.dumps(payload), env=env or self.env, cwd=self.repo, capture_output=True, text=True,
+            check=False, timeout=5,
+        )
 
     def run_payload(self, client, payload, *, enforce=True):
         argv = [sys.executable, "-I", str(HOOK), "--client", client]
@@ -277,3 +287,51 @@ class TaskHooksTest(unittest.TestCase):
         self.assertEqual(self.run_payload("agy", payload, enforce=False), {"decision": "ask"})
         (Path(self.env["XDG_CONFIG_HOME"]) / "pm-flow" / "tasks.toml").unlink()
         self.assertEqual(self.run_payload("agy", payload), {"decision": "ask"})
+
+    def test_depth_guard_silences_the_hook(self):
+        heartbeat = self.data / "task-hook-claude.json"
+        result = self.run_raw(
+            "claude", {"hook_event_name": "SessionStart", "cwd": str(self.repo), "session_id": "fixture-session"},
+            env={**self.env, "PM_DEPTH": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(heartbeat.exists())
+
+    def test_zero_headless_value_still_runs_the_hook(self):
+        heartbeat = self.data / "task-hook-claude.json"
+        result = self.run_raw(
+            "claude", {"hook_event_name": "SessionStart", "cwd": str(self.repo), "session_id": "fixture-session"},
+            env={**self.env, "PM_HEADLESS": "0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(heartbeat.exists())
+        self.assertNotEqual(result.stdout, "")
+
+    def test_capture_records_one_redacted_payload(self):
+        captures = self.data / "captures"
+        payload = {
+            "hook_event_name": "PreToolUse", "cwd": str(self.repo), "session_id": "fixture-session",
+            "tool_name": "Write", "tool_input": {"file_path": "safe.txt", "content": "fixture-private-content"},
+            "prompt": "fixture-private-prompt", "last_assistant_message": "fixture-private-answer",
+        }
+        result = self.run_raw("claude", payload, env={**self.env, "PM_HOOK_CAPTURE_DIR": str(captures)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = sorted(captures.glob("*.json"))
+        self.assertEqual(len(files), 1)
+        text = files[0].read_text()
+        record = json.loads(text)
+        self.assertEqual((record["client"], record["entry"]), ("claude", "task-tracking"))
+        self.assertEqual(record["payload"]["hook_event_name"], "PreToolUse")
+        self.assertEqual(record["payload"]["tool_input"]["file_path"], "safe.txt")
+        self.assertNotIn("fixture-private", text)
+
+    def test_headless_child_captures_nothing(self):
+        captures = self.data / "captures"
+        result = self.run_raw(
+            "claude", {"hook_event_name": "SessionStart", "cwd": str(self.repo), "session_id": "fixture-session"},
+            env={**self.env, "PM_HOOK_CAPTURE_DIR": str(captures), "PM_HEADLESS": "1"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(captures.exists())
