@@ -5,31 +5,30 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from pmflow.task_policy import TrackingDestination
+from pmflow.task_provider import (
+    Board,
+    ConcurrentEdit,
+    ConfigurationError,
+    Item,
+    ItemPage,
+    ItemUnavailable,
+    MutationUncertain,
+    ProjectField,
+    ProviderConnection,
+    ProviderError,
+    ReadError,
+    TrackingTransport,
+)
+from pmflow.task_store import STATES, TaskError
 
-class ProjectsError(Exception):
-    """A task board operation failed without exposing the request or response."""
-
-
-class ConfigurationError(ProjectsError):
-    """The board, identity or requested field is invalid before mutation."""
-
-
-class ReadError(ProjectsError):
-    """A complete GraphQL result could not be read or verified."""
-
-
-class ItemUnavailable(ReadError):
-    """The verified board lookup returned no accessible item."""
-
-
-class MutationUncertain(ProjectsError):
-    """GitHub may have applied a mutation that could not be verified."""
+ProjectsError = ProviderError
 
 
 @dataclass(frozen=True)
@@ -41,38 +40,8 @@ class BoardConfig:
     pin_cwd: Path
     field_ids: Mapping[str, str] | None = None
 
-
-@dataclass(frozen=True)
-class ProjectField:
-    id: str
-    data_type: str
-    options: Mapping[str, str]
-
-
-@dataclass(frozen=True)
-class Board:
-    id: str
-    url: str
-    fields: Mapping[str, ProjectField]
-    can_update: bool
-
-
-@dataclass(frozen=True)
-class Item:
-    id: str
-    content_id: str
-    content_type: str
-    url: str | None
-    archived: bool
-    values: Mapping[str, str] = field(default_factory=dict)
-
-
-class ConcurrentEdit(ProjectsError):
-    """A newer observation differs from the caller's preflight before mutation."""
-
-    def __init__(self, item: Item) -> None:
-        super().__init__("GitHub Project item changed before mutation")
-        self.item = item
+    def signature_identity(self) -> tuple[str, str, int, str, str]:
+        return self.login.casefold(), self.owner.casefold(), self.number, self.project_id, str(self.pin_cwd)
 
 
 _FIELDS = {
@@ -101,6 +70,7 @@ _OPTIONS = {
     ),
     "publication": ("Incompleta", "Confirmada"),
 }
+STATE_NAMES = MappingProxyType(dict(zip(STATES, _OPTIONS["state"], strict=True)))
 _LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}")
 _ISSUE = re.compile(
     r"https://github\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/issues/([1-9][0-9]*)"
@@ -324,6 +294,7 @@ class GitHubProjects:
             lambda query, variables: _gh_request(config, query, variables)
         )
         self._fields = dict(expected_fields) if expected_fields is not None else None
+        self._verified_fields: dict[str, ProjectField] | None = None
 
     def _call(self, query: str, variables: JsonObject) -> JsonObject:
         try:
@@ -383,6 +354,9 @@ class GitHubProjects:
                 break
             _check_cursor(after, seen)
         fields = self._map_fields(nodes)
+        if self._verified_fields is not None and self._verified_fields != fields:
+            raise ConfigurationError("GitHub Project field mapping changed during the operation")
+        self._verified_fields = fields
         return Board(project["id"], url, MappingProxyType(fields), can_update)
 
     def _map_fields(self, nodes: list[JsonObject]) -> dict[str, ProjectField]:
@@ -452,8 +426,7 @@ class GitHubProjects:
         seen_items: set[str] = set()
         after: str | None = None
         while True:
-            response = self._call(_ITEMS, {"project": board.id, "after": after})
-            page, after = _connection(_object(response.get("node")).get("items"))
+            page, after = self._item_page(board, after)
             for row in page:
                 item_id = row.get("id")
                 if not _nonempty_string(item_id) or item_id in seen_items:
@@ -465,6 +438,30 @@ class GitHubProjects:
             if after is None:
                 return
             _check_cursor(after, seen)
+
+    def _item_page(self, board: Board, cursor: str | None) -> tuple[list[JsonObject], str | None]:
+        response = self._call(_ITEMS, {"project": board.id, "after": cursor})
+        return _connection(_object(response.get("node")).get("items"))
+
+    def read_page(self, cursor: str | None = None) -> ItemPage:
+        board = self.verify()
+        rows, next_cursor = self._item_page(board, cursor)
+        if next_cursor is not None and next_cursor == cursor:
+            raise ReadError("GitHub Projects repeated a page cursor")
+        items = []
+        seen = set()
+        for row in rows:
+            if row.get("type") == "PULL_REQUEST" and _object(row.get("content")).get("__typename") == "PullRequest":
+                continue
+            item = self._parse_item(row, board)
+            if item.id in seen:
+                raise ReadError("GitHub Projects repeated a project item")
+            seen.add(item.id)
+            current = self._get_item(item.id, board)
+            if (current.content_id, current.content_type) != (item.content_id, item.content_type):
+                raise ReadError("GitHub Projects item identity changed while reading its page")
+            items.append(current)
+        return ItemPage(tuple(items), next_cursor)
 
     def find_draft(self, marker: str) -> tuple[Item, ...]:
         """Find a complete set of drafts with an exact marker on its own line."""
@@ -757,7 +754,7 @@ class GitHubProjects:
             )
         board = self._write_board()
         current = self._get_item(item_id, board)
-        if expected is not None and current != expected:
+        if expected is not None and current.fingerprint != expected.fingerprint:
             raise ConcurrentEdit(current)
         if current.archived:
             raise ConfigurationError(
@@ -797,3 +794,49 @@ class GitHubProjects:
                 "GitHub Projects field update could not be verified"
             ) from None
         return confirmed
+
+
+def connect_tracking(
+    route: TrackingDestination, excluded_roots: tuple[Path, ...],
+    factory: Callable[[BoardConfig], TrackingTransport] = GitHubProjects,
+) -> ProviderConnection:
+    """Translate trusted policy to a pinned Projects adapter and v1 field encoding."""
+    try:
+        section = route.options
+        if not isinstance(section, dict):
+            raise TypeError
+        if route.seal is None:
+            if set(section) - {"login", "owner", "number", "project_id", "pin_cwd", "field_ids"}:
+                raise ValueError
+            login, target = section["login"], section["project_id"]
+        else:
+            if set(section) - {"owner", "number", "pin_cwd", "field_ids"}:
+                raise ValueError
+            login, target = route.account, route.target
+        owner, number = section["owner"], section["number"]
+        if (not all(isinstance(value, str) and _LOGIN.fullmatch(value) for value in (login, owner))
+                or not _nonempty_string(target) or type(number) is not int or not 1 <= number <= 2**31 - 1):
+            raise ValueError
+        pin = Path(section["pin_cwd"]).expanduser()
+        if not pin.is_absolute():
+            raise ValueError
+        pin = pin.resolve(strict=True)
+        if not pin.is_dir() or any(pin.is_relative_to(root) for root in excluded_roots):
+            raise ValueError
+        expected_url = f"https://github.com/users/{owner}/projects/{number}"
+        if route.board_url and route.board_url.removesuffix("/").casefold() != expected_url.casefold():
+            raise ValueError
+        fields = section.get("field_ids")
+        if fields is not None and (
+            not isinstance(fields, dict) or set(fields) != set(_FIELDS)
+            or not all(_nonempty_string(value) for value in fields.values())
+            or len(set(fields.values())) != len(fields)
+        ):
+            raise ValueError
+        config = BoardConfig(login, owner, number, target, pin, fields)
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        raise TaskError("github_config", "Configure the pinned GitHub Project in tasks.toml.") from None
+    return ProviderConnection(
+        factory(config), frozenset({"search", "read", "create", "link", "update"}),
+        STATE_NAMES, *_OPTIONS["publication"], config.signature_identity(),
+    )
