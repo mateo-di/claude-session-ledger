@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">PM Flow — Project Manager Flow</title>
+  <desc id="desc">Three tracks join at a checkmark, bringing work from several sessions together.</desc>
+  <defs>
+    <linearGradient id="ink" x2="1" y2=".4">
+      <stop stop-color="#0D152B"/>
+      <stop offset="1" stop-color="#102842"/>
+    </linearGradient>
+    <pattern id="grid" x="2" y="0" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="16" cy="16" r="1.4" fill="#ABC8EF" opacity=".22"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".35" stop-color="white"/>
+    </linearGradient>
+    <mask id="field"><rect x="510" width="770" height="320" rx="28" fill="url(#fade)"/></mask>
+  </defs>
+
+  <rect width="1280" height="320" rx="28" fill="url(#ink)"/>
+  <rect x="510" width="770" height="320" fill="url(#grid)" mask="url(#field)"/>
+
+  <!-- The mark joins two routes into the stem of a P. -->
+  <g fill="none" stroke-width="15" stroke-linecap="round">
+    <path d="M77 218V143Q77 103 117 103H164" stroke="#A8AEFF"/>
+    <path d="M112 218V185Q112 139 155 139H164Q184 139 184 159T164 179H148" stroke="#59E4CD"/>
+  </g>
+  <circle cx="184" cy="103" r="10" fill="#FFC378"/>
+
+  <g fill="#FAF9F1">
+    <text x="229" y="118" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="bold" letter-spacing="4.5" fill="#B9CCDE">PROJECT MANAGER FLOW</text>
+    <!-- Geometric wordmark -->
+    <path fill-rule="evenodd" d="M230 222V141H266C309 141 309 197 266 197H248V222ZM248 157V181H265C283 181 283 157 265 157Z"/>
+    <path d="M309 222V141H329L353 184L377 141H397V222H379V171L358 208H347L326 171V222Z"/>
+    <path d="M433 222V141H492V157H451V176H486V192H451V222ZM503 222V137H520V222Z"/>
+    <path fill-rule="evenodd" d="M532 192a32 32 0 1 0 64 0 32 32 0 1 0-64 0M549 192a15 17 0 1 0 30 0 15 17 0 1 0-30 0"/>
+    <path d="M599 162H617L628 201L640 162H655L667 201L678 162H695L675 222H659L647 185L635 222H619Z"/>
+  </g>
+
+  <g fill="none" stroke-linecap="round" stroke-width="7">
+    <path d="M793 80H871C943 80 917 160 989 160" stroke="#A8AEFF"/>
+    <path d="M835 240H935C1007 240 981 160 1053 160" stroke="#FFC378"/>
+    <path d="M767 160H1154" stroke="#59E4CD"/>
+    <g fill="#10233D" stroke-width="6">
+      <circle cx="793" cy="80" r="10" stroke="#A8AEFF"/>
+      <circle cx="767" cy="160" r="10" stroke="#59E4CD"/>
+      <circle cx="835" cy="240" r="10" stroke="#FFC378"/>
+      <circle cx="871" cy="80" r="10" stroke="#A8AEFF"/>
+      <circle cx="935" cy="240" r="10" stroke="#FFC378"/>
+      <circle cx="857" cy="160" r="10" stroke="#59E4CD"/>
+      <circle cx="989" cy="160" r="10" stroke="#59E4CD"/>
+      <circle cx="1053" cy="160" r="10" stroke="#59E4CD"/>
+    </g>
+    <circle cx="1160" cy="160" r="56" stroke="#59E4CD" stroke-width="2" opacity=".36"/>
+    <circle cx="1160" cy="160" r="41" fill="#59E4CD"/>
+    <path d="M1142 160l12 12 24-26" stroke-linejoin="round" stroke="#0D2038" stroke-width="8"/>
+  </g>
+</svg>
