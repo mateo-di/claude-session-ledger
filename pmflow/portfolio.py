@@ -1,5 +1,6 @@
 """Read-only reconciliation of explicitly enrolled personal GitHub Projects."""
 
+import hashlib
 import json
 import os
 import re
@@ -69,7 +70,10 @@ _PULL_URL = re.compile(r"https://github\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/p
 
 
 def _destinations():
-    config = _read_config(_config_path().with_name("portfolio.toml"))
+    path = _config_path().with_name("portfolio.toml")
+    if stat.S_IMODE(path.lstat().st_mode) != 0o600:
+        raise ConfigurationError("Portfolio configuration requires mode 0600")
+    config = _read_config(path)
     if (set(config) != {"version", "login", "pin_cwd", "destinations"}
             or type(config["version"]) is not int or config["version"] != 1
             or not isinstance(config["destinations"], list) or not config["destinations"]):
@@ -81,7 +85,8 @@ def _destinations():
     boards = []
     numbers, ids = set(), set()
     for dest in config["destinations"]:
-        if set(dest) != {"number", "project_id"} or dest["number"] in numbers or dest["project_id"] in ids:
+        if (set(dest) != {"number", "project_id"} or dest["number"] in numbers or dest["project_id"] in ids
+                or not re.fullmatch(r"PVT_[a-zA-Z0-9_-]{1,250}", dest["project_id"])):
             raise ConfigurationError("Invalid or duplicate portfolio destination")
         numbers.add(dest["number"])
         ids.add(dest["project_id"])
@@ -160,8 +165,10 @@ def _review(board, previous, today):
             items[item_id] = {**prior, "missing": True}
             flag("missing_item", "Check removal or archival before retiring the local reference.")
             continue
-        if prior and "binding" in prior:
-            record["binding"] = prior["binding"]
+        if prior:
+            for field in ("binding", "reference_values"):
+                if field in prior:
+                    record[field] = prior[field]
         if record.get("excluded"):
             flag("excluded_issue", "Check the linked issue owner. No external repository was queried.")
             continue
@@ -176,9 +183,13 @@ def _review(board, previous, today):
         if binding and (binding["key"] != key or binding["content_id"] != record["content_id"]):
             flag("identity_changed", "Verify the original PM key and linked content before relinking.")
         if prior and not prior.get("excluded"):
-            changes = sorted(k for k in _FIELDS if prior["values"].get(k) != values.get(k))
+            reference = prior.get("reference_values", prior["values"])
+            changes = sorted(k for k in _FIELDS if reference.get(k) != values.get(k))
             if changes:
+                record["reference_values"] = reference
                 flag("fields_changed", "Compare changed fields with the local plan.", fields=changes)
+            else:
+                record.pop("reference_values", None)
         if values.get("publication") != "Confirmada":
             flag("unconfirmed", "Review the publication before using this card.")
         if not values.get("state"):
@@ -205,7 +216,7 @@ def _review(board, previous, today):
     return findings
 
 
-def reconcile(*, dry_run=False):
+def reconcile(*, dry_run=False, accept_fields=None):
     boards = _destinations()
     login = boards[0]._config.login
     root = data_dir()
@@ -214,8 +225,12 @@ def reconcile(*, dry_run=False):
     findings = []
     count = 0
     today = datetime.now().astimezone().date()
-    with (root / "portfolio.lock").open("a") as lock:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(root / "portfolio.lock", flags, 0o600), "a") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("Untrusted portfolio lock")
         state.flock_exclusive(lock.fileno(), 0, "portfolio")
+        old = {}
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -236,17 +251,31 @@ def reconcile(*, dry_run=False):
                 raise ValueError("Portfolio destination changed")
             findings.extend(_review(board, prior.get("items", {}), today))
             snapshot["boards"][project_id] = board
+        token = None
+        if any(f["reason"] == "fields_changed" for f in findings):
+            token = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+        if accept_fields is not None:
+            if dry_run or not token or accept_fields != old.get("review_token") or accept_fields != token:
+                raise ConfigurationError("Review token is missing or stale")
+            for board in snapshot["boards"].values():
+                for record in board["items"].values():
+                    if not record.get("missing") and not record.get("excluded"):
+                        record.pop("reference_values", None)
+            findings = [f for f in findings if f["reason"] != "fields_changed"]
+            token = None
         if not dry_run:
+            snapshot["review_token"] = token
             snapshot["findings"] = findings
             snapshot["checked_on"] = today.isoformat()
             state.write_json(path, snapshot)
     return {"ok": True, "boards": len(boards), "items": count, "dry_run": dry_run,
-            "overdue": sum(f["reason"] == "overdue" for f in findings), "findings": findings}
+            "overdue": sum(f["reason"] == "overdue" for f in findings), "findings": findings,
+            "review_token": None if dry_run else token}
 
 
 def dispatch(args):
     try:
-        result = reconcile(dry_run=args.dry_run)
+        result = reconcile(dry_run=args.dry_run, accept_fields=args.accept_fields)
     except (ConfigurationError, TaskError):
         result = {"ok": False, "error": "portfolio_configuration"}
     except (ReadError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, state.LockBusy):

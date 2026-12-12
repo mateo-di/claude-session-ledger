@@ -136,7 +136,12 @@ overdue follow-ups and boards. Review each finding by board number, item ID and 
 
 The mirror binds confirmed cards with unique keys to their existing item and content
 IDs, including cards without a marker. Missing cards and key conflicts remain visible.
-Managed field changes are compared with the preceding scan. For issues and canonical
+Compare each changed card's saved `reference_values` with its latest `values`.
+Further scans retain outstanding differences until they revert or you acknowledge
+all reviewed field changes with `pm-scaffold.py portfolio --accept-fields TOKEN --json`.
+Use the `review_token` from the saved snapshot. A new observation that differs from
+that snapshot invalidates the token. Acknowledgment only updates the local field
+baseline. Identity conflicts and proposals remain visible. For issues and canonical
 PR evidence on cards in review, check the proposed action before changing the task.
 Only the pinned owner's repositories qualify. The scan never creates cards, changes
 GitHub fields or enqueues local task updates. Keep the task dispatcher enabled for

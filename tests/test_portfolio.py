@@ -57,13 +57,14 @@ class PortfolioTest(unittest.TestCase):
         self.config.parent.mkdir(parents=True, mode=0o700)
         self.config.write_text(f'version = 1\nlogin = "example"\npin_cwd = "{home}"\n'
                                f'[[destinations]]\nnumber = 7\nproject_id = "{PROJECT_ID}"\n')
+        self.config.chmod(0o600)
         self.enterContext(patch.dict(os.environ, {"HOME": str(home), "PM_FLOW_DATA": str(self.data),
                                                  "XDG_CONFIG_HOME": str(home / ".config")}, clear=True))
         self.request = self.enterContext(patch("pmflow.github_projects._gh_request"))
 
-    def check(self, *responses, dry_run=False):
+    def check(self, *responses, dry_run=False, accept_fields=None):
         self.request.side_effect = responses
-        result = portfolio.reconcile(dry_run=dry_run)
+        result = portfolio.reconcile(dry_run=dry_run, accept_fields=accept_fields)
         for config, query, _ in (call.args for call in self.request.call_args_list):
             self.assertEqual(config.owner, "example")
             self.assertEqual(config.login, "example")
@@ -129,6 +130,29 @@ class PortfolioTest(unittest.TestCase):
         self.assertEqual(1, self.check(*responses)["items"])
         self.assertEqual(1, self.check(*responses)["items"])
 
+    def test_persistent_changes_require_a_saved_token_and_fresh_matching_read(self):
+        self.check(board_result(), cards(card()))
+        responses = (board_result(), cards(card(next_step="Changed")))
+        preview = self.check(*responses, dry_run=True)
+        self.assertIsNone(preview["review_token"])
+        changed = self.check(*responses)
+        token = changed["review_token"]
+        self.assertTrue(token)
+        self.assertEqual(changed, self.check(*responses))
+        old = self.path.read_bytes()
+        snapshot = json.loads(old)
+        self.assertEqual(changed["findings"], snapshot["findings"])
+        self.assertEqual(token, snapshot["review_token"])
+        with self.assertRaises(ConfigurationError):
+            self.check(board_result(), cards(card(next_step="Changed again")), accept_fields=token)
+        self.assertEqual(old, self.path.read_bytes())
+        accepted = self.check(*responses, accept_fields=token)
+        self.assertIsNone(accepted["review_token"])
+        self.assertEqual([], accepted["findings"])
+        self.assertEqual(accepted, self.check(*responses))
+        with self.assertRaises(ConfigurationError):
+            self.check(*responses, accept_fields=token)
+
     def test_key_changes_and_reuse_stay_in_review_across_runs(self):
         self.check(board_result(), cards(card()))
         for _ in range(2):
@@ -139,6 +163,13 @@ class PortfolioTest(unittest.TestCase):
             items = json.loads(self.path.read_text())["boards"][PROJECT_ID]["items"]
             self.assertEqual("IMP-00", items["A"]["binding"]["key"])
             self.assertNotIn("binding", items["B"])
+
+    def test_acknowledgment_does_not_resolve_identity_conflicts(self):
+        self.check(board_result(), cards(card()))
+        responses = (board_result(), cards(card("NEW-KEY")))
+        token = self.check(*responses)["review_token"]
+        result = self.check(*responses, accept_fields=token)
+        self.assertEqual(["identity_changed"], [f["reason"] for f in result["findings"]])
 
     def test_incomplete_reads_never_replace_the_mirror(self):
         self.check(board_result(), cards(card()))
@@ -151,7 +182,7 @@ class PortfolioTest(unittest.TestCase):
             self.assertEqual(saved, self.path.read_bytes())
 
     def test_cli_rejects_untrusted_config_without_contacting_github(self):
-        self.config.chmod(0o666)
+        self.config.chmod(0o644)
         output = io.StringIO()
         with (
             patch.object(sys, "argv", ["pm", "portfolio", "--json"]),
@@ -163,6 +194,16 @@ class PortfolioTest(unittest.TestCase):
         self.assertFalse(json.loads(output.getvalue())["ok"])
         self.request.assert_not_called()
         self.assertFalse(self.path.exists())
+
+    def test_symlink_lock_and_invalid_node_id_stop_before_github(self):
+        self.data.mkdir()
+        (self.data / "portfolio.lock").symlink_to(self.config)
+        with self.assertRaises(OSError):
+            portfolio.reconcile()
+        self.config.write_text(self.config.read_text().replace(PROJECT_ID, "not-a-project"))
+        with self.assertRaises(ConfigurationError):
+            portfolio.reconcile()
+        self.request.assert_not_called()
 
     def test_config_requires_explicit_unique_personal_destinations(self):
         base = self.config.read_text()

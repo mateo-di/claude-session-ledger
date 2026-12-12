@@ -1123,11 +1123,16 @@ def main():
     from pmflow import commands
     commands.register(subparsers)
 
-    from pmflow import portfolio
+    def run_portfolio(args):
+        from pmflow.portfolio import dispatch
+        dispatch(args)
+
     p_portfolio = subparsers.add_parser("portfolio", help="Reconcile configured personal boards without remote writes")
     p_portfolio.add_argument("--json", dest="json_output", action="store_true")
-    p_portfolio.add_argument("--dry-run", action="store_true", help="Leave the local portfolio snapshot unchanged")
-    p_portfolio.set_defaults(func=portfolio.dispatch)
+    portfolio_mode = p_portfolio.add_mutually_exclusive_group()
+    portfolio_mode.add_argument("--dry-run", action="store_true", help="Leave the local portfolio snapshot unchanged")
+    portfolio_mode.add_argument("--accept-fields", metavar="TOKEN", help="Acknowledge the saved field changes locally")
+    p_portfolio.set_defaults(func=run_portfolio)
 
     args = parser.parse_args()
     if args.command == "session-end" and args.abandoned and (
