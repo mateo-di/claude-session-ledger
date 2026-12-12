@@ -635,6 +635,32 @@ class TaskSyncTest(TaskSyncFixture):
         self.assertEqual(self.sync()[-1]["detail"], "queued_context_revoked")
         self.assertEqual(self.remote.calls, [])
 
+    def test_new_revision_cannot_redirect_a_legacy_capture_before_first_sync(self):
+        task = self.capture()
+        self.mode("manual")
+        original = self.settings.read_text()
+        other_url = "https://github.com/users/other/projects/4"
+        self.settings.write_text(original.replace(BOARD_URL, other_url)
+                                 .replace('"example"', '"other"').replace('"PVT_fixture"', '"PVT_other"'))
+        self.context = TaskPolicy.load().context(self.personal, category="research")
+        self.update(task, next_step="Progress recorded before first sync")
+        other_board = FakeBoard("PVT_other", other_url)
+
+        def connect(config):
+            self.assertEqual((config.login, config.project_id), ("other", "PVT_other"))
+            return other_board
+
+        result = self.sync(engine=TaskSync(self.store, connect))[-1]
+        self.assertEqual((result["status"], result["detail"]), ("blocked", "queued_context_revoked"))
+        self.assertEqual(other_board.verifications, 0)
+        self.assertEqual(other_board.calls, [])
+
+        self.settings.write_text(original)
+        self.context = TaskPolicy.load().context(self.personal, category="research")
+        self.update(task, next_step="Progress under the original account")
+        self.assertEqual(self.sync()[-1]["status"], "synced")
+        self.assertEqual(self.remote_values()["next_step"], "Progress under the original account")
+
     def test_revocation_after_intent_during_provider_preflight_stops_send(self):
         self.capture()
         self.mode("manual")

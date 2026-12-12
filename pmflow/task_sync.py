@@ -495,13 +495,19 @@ class TaskSync:
                 policy, payload, route = _authorize(op)
                 if delivery and delivery["conflict"]:
                     return self._record(op, "conflict", delivery["conflict"])
+                pinned_signature = delivery["board_signature"] if delivery else None
+                if route.seal is None and pinned_signature is None:
+                    # Legacy captures only pin the full policy until the board has been verified.
+                    captured_policy = (op["capture_context"] or "").partition(":")[0]
+                    if captured_policy != op["policy_fingerprint"]:
+                        return self._record(op, "blocked", "queued_context_revoked")
                 connection = self._connect(policy, route)
                 board = self._verify(route, connection)
                 if not board.can_update:
                     raise ConfigurationError("Tracking destination cannot be updated")
                 signature = _provider_signature(route, connection, board)
                 if delivery and (delivery["destination"] != route.id
-                                 or delivery["board_signature"] not in (None, signature)):
+                                 or pinned_signature not in (None, signature)):
                     return self._record(op, "blocked", _route_code(route, "destination_changed"))
                 if attempt:
                     if attempt["step"] in _CREATE:
