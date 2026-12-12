@@ -81,6 +81,8 @@ _PULL = """
     }
 """
 _PULL_URL = re.compile(r"https://github\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/pull/([1-9][0-9]{0,9})")
+# Do not inherit any repository links or URL exceptions from the pilot.
+_TEXT_POLICY = TaskPolicy("portfolio", (), (), frozenset(), {}, (), None, "")
 
 
 def _destinations():
@@ -328,15 +330,10 @@ def _exclude_legacy(path, item):
             raise TaskError("legacy_task", "Use the task outbox for this item.")
 
 
-def _next_step(value):
-    # Do not inherit any repository links or URL exceptions from the pilot.
-    return TaskPolicy("portfolio", (), (), frozenset(), {}, (), None, "").text("next_step", value)
-
-
 def _change(row, field, value):
     values = row["values"]
     if field == "next_step":
-        value = _next_step(value)
+        value = _TEXT_POLICY.text(field, value)
     elif field == "state" and value in _STATE_NAMES:
         value = _STATE_NAMES[value]
     else:
@@ -421,14 +418,21 @@ def _link_step(saved, link, intent, recover):
 def link_issue(number, key, item_id, issue_url, status, next_step, *, apply=None, recover=False):
     if status not in ("pending", "in_progress") or not item_id.strip():
         raise TaskError("invalid_change", "Specify the existing issue item and an active state.")
-    fields = {"task_key": key, "state": _STATE_NAMES[status], "next_step": _next_step(next_step),
-              "publication": "Confirmada"}
+    fields = {"task_key": _TEXT_POLICY.text("task_key", key), "state": _STATE_NAMES[status],
+              "next_step": _TEXT_POLICY.text("next_step", next_step), "publication": "Confirmada"}
     link = {"item_id": item_id, "issue": issue_url, "fields": fields}
     return _write(number, key, None, None, apply, recover, link)
 
 
 def update(number, key, field, value, *, apply=None, recover=False):
     return _write(number, key, field, value, apply, recover, None)
+
+
+def _save_attempt(path, attempt):
+    if "link" in attempt and (attempt.get("verified_steps") or attempt["status"] == "uncertain"):
+        # Older clients block previews on uncertain and cannot recover a null key.
+        attempt = {**attempt, "status": "uncertain", "link_status": attempt["status"], "key": None}
+    state.write_json(path, attempt)
 
 
 def _write(number, key, field, value, apply, recover, link):
@@ -450,6 +454,9 @@ def _write(number, key, field, value, apply, recover, link):
             intent = {}
         else:
             intent = state.read_json(review)
+            if "link_status" in intent:
+                intent["status"] = intent.pop("link_status")
+                intent["key"] = intent["link"]["fields"]["task_key"]
         if recover and apply is not None:
             raise TaskError("invalid_review", "Recovery cannot send a change.")
         if intent.get("status") == "uncertain" and (not recover or bool(link) != ("link" in intent)):
@@ -500,7 +507,7 @@ def _write(number, key, field, value, apply, recover, link):
                     summary["verified_steps"] += 1
             result = {**summary, "status": status}
             try:
-                state.write_json(review, result)
+                _save_attempt(review, result)
             except OSError:
                 raise MutationUncertain("Could not persist the confirmed response") from None
             return {"ok": True, **result}
@@ -519,7 +526,7 @@ def _write(number, key, field, value, apply, recover, link):
         digest = [nonce, [str(c) for c in configs], fresh["signature"], row, summary]
         token = hashlib.sha256(json.dumps(digest, sort_keys=True).encode()).hexdigest()
         if apply is None:
-            state.write_json(review, {**summary, "nonce": nonce, "token": token, "status": "preview"})
+            _save_attempt(review, {**summary, "nonce": nonce, "token": token, "status": "preview"})
             return {"ok": True, **summary, "status": "preview", "review_token": token}
         if token != apply:
             raise TaskError("invalid_review", "The requested change no longer matches the review.")
@@ -533,8 +540,8 @@ def _write(number, key, field, value, apply, recover, link):
                 raise ConfigurationError("Destination changed")
             check(final)
             _exclude_legacy(store.path, item)
-            state.write_json(review, {**summary, "status": "uncertain", "content_id": item.content_id,
-                                      "expected_fields": expected_fields})
+            _save_attempt(review, {**summary, "status": "uncertain", "content_id": item.content_id,
+                                   "expected_fields": expected_fields})
 
         actual = source.set_field(item_id, field, value, expected=item, before_send=before_send)
         if actual != expected:

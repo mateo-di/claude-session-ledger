@@ -169,6 +169,10 @@ fields on GitHub. The command leaves the issue body and native Status alone
 and never creates a card.
 
 After the first send, finish this link before other portfolio writes.
+Upgrade all clients before sending. During an active link, clients predating
+`portfolio-link-issue` see a locked write. Do not use them to send or recover.
+If an older scan drops the board signature, run `portfolio --json` again
+with the updated client before resuming.
 To resume, preview again with the same arguments. Keep `portfolio-write.json`.
 If a write is uncertain, wait for it to settle and repeat the original command
 with `--recover` in place of `--apply TOKEN`. Recovery only reads GitHub and

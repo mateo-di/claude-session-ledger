@@ -250,11 +250,20 @@ class PortfolioTest(unittest.TestCase):
         return [call.args[2]["input"] for call in self.request.call_args_list
                 if call.args[1].lstrip().startswith("mutation")]
 
+    def assert_link_guarded(self, status):
+        journal = json.loads((self.data / "portfolio-write.json").read_text())
+        self.assertEqual("uncertain", journal["status"])
+        self.assertEqual(status, journal["link_status"])
+        self.assertIsNone(journal["key"])
+        self.assertEqual("PLAN-1", journal["link"]["fields"]["task_key"])
+
     def link_send(self, step, *, uncertain=False):
         row = open_issue(step)
         self.request.side_effect = [board_result(), cards(row)]
         review = portfolio.link_issue(*LINK)
         self.assertEqual("preview", review["status"])
+        if step:
+            self.assert_link_guarded("preview")
         self.assertEqual(step, review["verified_steps"])
         self.assertEqual(step, len(self.mutations()))
         self.request.side_effect = [
@@ -271,6 +280,8 @@ class PortfolioTest(unittest.TestCase):
             result = self.link_send(step)
             self.assertEqual(("confirmed", name), (result["status"], result["field"]))
             self.assertEqual("F_" + name, self.mutations()[-1]["fieldId"])
+            if step < 3:
+                self.assert_link_guarded("confirmed")
             if step == 0:
                 with self.assertRaises(TaskError):
                     portfolio.update(7, "PLAN-1", "next_step", "Another")
@@ -279,6 +290,7 @@ class PortfolioTest(unittest.TestCase):
                 self.request.side_effect = [board_result(), cards(open_issue(1))]
                 portfolio.reconcile()
         self.assertEqual({"singleSelectOptionId": "O_publication_1"}, self.mutations()[-1]["value"])
+        self.assertEqual("confirmed", json.loads((self.data / "portfolio-write.json").read_text())["status"])
         self.assertFalse(any("body" in call.args[1] or "addProject" in call.args[1]
                              for call in self.request.call_args_list))
         self.request.side_effect = [board_result(), cards(open_issue(4))]
@@ -307,6 +319,23 @@ class PortfolioTest(unittest.TestCase):
         with self.assertRaises(TaskError):
             portfolio.link_issue(*LINK)
         self.assertFalse(self.mutations())
+
+    def test_link_issue_rejects_sensitive_key_before_review(self):
+        key = "ghp_" + "x" * 36
+        self.assertTrue(portfolio.IDENTIFIER.fullmatch(key))
+        with self.assertRaises(TaskError) as caught:
+            portfolio.link_issue(7, key, *LINK[2:])
+        self.assertEqual("unsafe_content", caught.exception.code)
+        self.request.assert_not_called()
+        self.assertFalse((self.data / "portfolio-write.json").exists())
+
+    def test_link_issue_rejects_key_in_pending_reference(self):
+        self.check(board_result(), cards(open_issue(), card("PLAN-1", identifier="B", publication=None)))
+        self.check(board_result(), cards(open_issue(), card("OTHER", identifier="B", publication=None)))
+        with self.assertRaises(TaskError) as caught:
+            portfolio.link_issue(*LINK)
+        self.assertEqual("ambiguous_card", caught.exception.code)
+        self.assertFalse((self.data / "portfolio-write.json").exists())
 
     def test_link_issue_rejects_saved_missing_bindings_and_archived_conflicts(self):
         blank = open_issue()
@@ -374,6 +403,7 @@ class PortfolioTest(unittest.TestCase):
         self.link_send(0)
         with self.assertRaises(MutationUncertain):
             self.link_send(1, uncertain=True)
+        self.assert_link_guarded("uncertain")
         with self.assertRaises(MutationUncertain):
             portfolio.update(7, "PLAN-1", None, None, recover=True)
         with self.assertRaises(MutationUncertain):
@@ -382,9 +412,11 @@ class PortfolioTest(unittest.TestCase):
         with self.assertRaises(MutationUncertain):
             portfolio.link_issue(*LINK, recover=True)
         self.assertEqual("recovered", portfolio.link_issue(*LINK, recover=True)["status"])
+        self.assert_link_guarded("recovered")
         self.assertEqual("next_step", self.link_send(2)["field"])
         with self.assertRaises(MutationUncertain):
             self.link_send(3, uncertain=True)
+        self.assert_link_guarded("uncertain")
         self.request.side_effect = [board_result(), cards(open_issue(4))] * 2
         portfolio.reconcile()
         self.assertEqual("recovered", portfolio.link_issue(*LINK, recover=True)["status"])
