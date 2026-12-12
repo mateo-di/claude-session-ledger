@@ -302,7 +302,7 @@ def _detach_locked(session_id, summary, commits, todos, end_claim=True, ended_at
                 if data.get("current_session") is None:
                     raise state.Skip
                 duration, n_commits, n_todos = lifecycle.close_session(
-                    data, summary, commits, todos, ended_at=ended_at
+                    data, summary, commits, todos, ended_at=ended_at, inferred=ended_at is not None
                 )
                 info.update(duration=duration, commits=n_commits, todos=n_todos)
                 result = "closed"

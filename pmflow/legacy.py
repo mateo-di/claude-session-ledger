@@ -381,9 +381,26 @@ def cmd_scaffold(args) -> None:
 
 def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | None, dict]:
     """Compute the v3.0 form of `old`. Returns (new, report); new is None when skipped."""
+    if not isinstance(old, dict) or any(
+        not isinstance(old.get(key, {}), dict) for key in ("stats", "health", "links", "related", "custom")
+    ):
+        return None, {"project": project_path.name, "status": "error", "reason": "invalid state object"}
     old_version = old.get("version")
     if old_version == "3.0":
         return None, {"project": project_path.name, "status": "skipped", "reason": "already v3.0"}
+    if old_version not in (None, "1.0", "2.0"):
+        return None, {"project": project_path.name, "status": "error", "reason": "unsupported state version"}
+
+    custom = old.get("custom", {}).copy()
+
+    def same_json(left, right):
+        # Python equality conflates booleans and numbers, even inside containers.
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+    def preserve(key, value):
+        while key in custom and not same_json(custom[key], value):
+            key = "legacy_" + key
+        custom.setdefault(key, value)
 
     # Build v3.0 structure
     new: dict = {
@@ -397,22 +414,23 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
     # v2.0 uses "session", v1.0 uses "current_session"
     if "current_session" in old:
         new["current_session"] = old["current_session"]
+        if "session" in old:
+            preserve("session", old["session"])
     elif "session" in old:
         session = old["session"]
-        if isinstance(session, dict):
-            is_active = session.get("active", False)
-            if is_active and session.get("started"):
-                new["current_session"] = {
-                    "started": session["started"],
-                    "focus": session.get("focus"),
-                    "completed_todos": 0,
-                    "commits": 0,
-                    "decisions": [],
-                }
-            else:
-                new["current_session"] = None
+        if isinstance(session, dict) and session.get("active") and session.get("started"):
+            new["current_session"] = {
+                "started": session["started"],
+                "focus": session.get("focus"),
+                "completed_todos": 0,
+                "commits": 0,
+                "decisions": [],
+                **{key: value for key, value in session.items() if key != "active"},
+            }
         else:
             new["current_session"] = None
+            if session is not None:
+                preserve("session", session)
     else:
         new["current_session"] = None
 
@@ -435,56 +453,44 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
         "goals_completed": old_stats.get("goals_completed", 0),
         "goals_total": old_stats.get("goals_total", 0),
     }
+    new["stats"].update({key: value for key, value in old_stats.items() if key not in new["stats"]})
 
     # ── health ──
-    new["health"] = {
-        "status": old_health.get("status", "active"),
-        "blockers": old_health.get("blockers", []),
-    }
+    new["health"] = {"status": "active", "blockers": [], **old_health}
+    if same_json(old_health.get("last_activity"), new["stats"]["last_activity"]):
+        new["health"].pop("last_activity", None)
 
     # ── links ──
     old_links = old.get("links", {})
     old_related = old.get("related", {})
-    old_pr = old.get("pr")
+    pr = old_links.get("pr") or old.get("pr")
 
     new["links"] = {
         "repository": old_links.get("repository") or old_related.get("repo"),
         "branch": old_links.get("branch") or old_related.get("branch"),
         "ticket": old_links.get("ticket") or old_related.get("ticket"),
-        "pr": None,
-        **{key: old_links[key] for key in ("source", "repo_default") if key in old_links},
+        "pr": pr if isinstance(pr, (str, int)) else None,
+        **{key: value for key, value in old_links.items() if key not in ("repository", "branch", "ticket", "pr")},
     }
 
-    # Handle pr field: simple value → links.pr, complex object → custom.pr
-    if old_links.get("pr"):
-        if isinstance(old_links["pr"], (str, int)):
-            new["links"]["pr"] = old_links["pr"]
-        else:
-            new["links"]["pr"] = None  # complex pr goes to custom
-    elif old_pr is not None:
-        if isinstance(old_pr, (str, int)):
-            new["links"]["pr"] = old_pr
-        # Complex pr objects handled below in custom
-
     # ── custom (everything unrecognized) ──
-    custom = old.get("custom", {})
     for key, value in old.items():
         if key not in V3_KNOWN_KEYS and key not in ("session", "related", "metadata"):
-            custom[key] = value
+            preserve(key, value)
 
-    # Move complex pr to custom if it's an object
-    if old_pr is not None and isinstance(old_pr, dict):
-        custom["pr"] = old_pr
-    if old_links.get("pr") and isinstance(old_links["pr"], dict):
-        custom["pr"] = old_links["pr"]
+    if old_links.get("pr") is not None and not same_json(old_links["pr"], new["links"]["pr"]):
+        preserve("pr", old_links["pr"])
 
-    # Preserve related.path in custom if it existed
-    if old_related.get("path"):
-        custom["related_path"] = old_related["path"]
+    if "path" in old_related:
+        preserve("related_path", old_related["path"])
+    mapped = {"repo": "repository", "branch": "branch", "ticket": "ticket"}
+    if any(key != "path" and (key not in mapped or not same_json(value, new["links"][mapped[key]]))
+           for key, value in old_related.items()):
+        preserve("related", old_related)
 
     # Preserve metadata if it existed (some old files have this)
     if "metadata" in old:
-        custom["metadata"] = old["metadata"]
+        preserve("metadata", old["metadata"])
 
     new["custom"] = custom
 
@@ -497,7 +503,7 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
         changes.append("session → current_session")
     if "related" in old:
         changes.append("related → links")
-    if custom and custom != old.get("custom", {}):
+    if custom and not same_json(custom, old.get("custom", {})):
         custom_keys = [k for k in custom if k not in old.get("custom", {})]
         if custom_keys:
             changes.append(f"moved to custom: {', '.join(custom_keys)}")
@@ -1122,6 +1128,28 @@ def main():
 
     from pmflow import commands
     commands.register(subparsers)
+
+    def run_portfolio(args):
+        from pmflow.portfolio import dispatch
+        dispatch(args)
+
+    p_portfolio = subparsers.add_parser("portfolio", help="Reconcile configured personal boards without remote writes")
+    p_portfolio.add_argument("--json", dest="json_output", action="store_true")
+    portfolio_mode = p_portfolio.add_mutually_exclusive_group()
+    portfolio_mode.add_argument("--dry-run", action="store_true", help="Leave the local portfolio snapshot unchanged")
+    portfolio_mode.add_argument("--accept-fields", metavar="TOKEN", help="Acknowledge the saved field changes locally")
+    p_portfolio.set_defaults(func=run_portfolio)
+
+    p_update = subparsers.add_parser("portfolio-update", help="Preview or confirm one adopted portfolio field")
+    p_update.add_argument("number", type=int, help="Personal GitHub Project number")
+    p_update.add_argument("key", help="Existing portfolio key")
+    change = p_update.add_mutually_exclusive_group(required=True)
+    change.add_argument("--state", help="pending, in_progress, in_review, blocked, paused, or done")
+    change.add_argument("--next-step", help="New next step in plain text")
+    change.add_argument("--recover", action="store_true", help="Check an uncertain update without sending")
+    p_update.add_argument("--apply", metavar="TOKEN", help="Send only the previously reviewed change")
+    p_update.add_argument("--json", dest="json_output", action="store_true")
+    p_update.set_defaults(func=run_portfolio)
 
     args = parser.parse_args()
     if args.command == "session-end" and args.abandoned and (

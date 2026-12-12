@@ -4,7 +4,7 @@
   "author": {
     "name": "mateo-di"
   },
-  "description": "Session ledger and project manager for Claude Code: hooks, the pm CLI and a grounded journal worker.",
+  "description": "PM Flow tracks projects, tasks and Claude Code sessions with hooks, the pm CLI and a journal worker.",
   "userConfig": {
     "projects_roots": {
       "type": "string",

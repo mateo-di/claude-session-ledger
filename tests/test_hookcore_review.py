@@ -176,6 +176,45 @@ class TestLifecycle(Base):
         self.assertEqual("2026-01-01T11:30:00Z", data["stats"]["last_activity"])
         self.assertEqual(90, data["stats"]["total_time_minutes"])
 
+    def test_long_auto_close_keeps_elapsed_time_separate_from_work_time(self):
+        data = self.open_data("2026-01-01T10:00:00Z", commits=2)
+        data["stats"]["total_time_minutes"] = 20
+        data["sessions_history"] = [{"duration_minutes": 20}]
+        lifecycle.auto_close(data, ended_at="2026-01-04T10:00:00Z")
+        first, inferred = data["sessions_history"]
+        self.assertEqual({"duration_minutes": 20}, first)
+        self.assertEqual(0, inferred["duration_minutes"])
+        self.assertEqual(4320, inferred["inferred_elapsed_minutes"])
+        self.assertEqual(20, data["stats"]["total_time_minutes"])
+        self.assertEqual(2, data["stats"]["total_commits"])
+
+    def test_explicit_long_close_and_exactly_one_day_auto_close_still_count(self):
+        data = self.open_data("2026-01-01T10:00:00Z")
+        lifecycle.close_session(data, "[swept] user summary", ended_at="2026-01-03T10:00:00Z")
+        self.assertEqual(2880, data["stats"]["total_time_minutes"])
+        self.assertNotIn("inferred_elapsed_minutes", data["sessions_history"][0])
+        data = self.open_data("2026-01-01T10:00:00Z")
+        lifecycle.auto_close(data, ended_at="2026-01-02T10:00:00Z")
+        self.assertEqual(1440, data["stats"]["total_time_minutes"])
+
+    def test_long_sweep_keeps_last_seen_without_counting_idle_days(self):
+        proj = self.project("p")
+        sessions.claim("s1", self.dead_pid(), "/x", None)
+        sessions.bind("s1", proj, "f")
+        data = self.read(proj)
+        data["current_session"]["started"] = "2026-01-01T10:00:00Z"
+        dump(proj / ".pm-state.json", data)
+        path = self.data / "claims" / "s1.json"
+        claim = json.loads(path.read_text())
+        claim["last_seen"] = "2026-01-03T10:00:00Z"
+        dump(path, claim)
+        self.assertEqual(["p"], sessions.sweep())
+        after = self.read(proj)
+        self.assertEqual(claim["last_seen"], after["stats"]["last_activity"])
+        self.assertEqual(data["stats"]["total_time_minutes"], after["stats"]["total_time_minutes"])
+        self.assertEqual(2880, after["sessions_history"][0]["inferred_elapsed_minutes"])
+        self.assertEqual(0, after["sessions_history"][0]["duration_minutes"])
+
     def test_abandoned_counts_no_time_and_keeps_last_activity(self):
         data = self.open_data("2020-01-01T10:00:00Z", commits=3)
         lifecycle.close_session(data, "[abandoned]", abandoned=True)

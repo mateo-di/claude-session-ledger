@@ -105,6 +105,87 @@ A conflicting remote change to a managed field freezes the projection. Run `task
 
 After a policy change that preserves the authorized board and account, resume the binding in a still-authorized scope and record a substantive checkpoint, such as an updated next step. The new revision captures the current policy. An identical update leaves the old provenance in place. Review any uncertain attempt before resuming sends. Use a distinct destination for a different board or account. Existing tasks and queued operations retain their original destination.
 
+## Reconcile multiple private boards
+
+Use `pm-scaffold.py portfolio --dry-run --json` to preview a read-only GitHub scan.
+Create an owner-controlled `${XDG_CONFIG_HOME:-$HOME/.config}/pm-flow/portfolio.toml`
+with the same permissions as `tasks.toml`. This separate file leaves the task policy
+fingerprint and queued updates intact. Use a stable personal checkout for the pin.
+Include only existing, private, open Projects owned by the pinned login and using
+the 13 fields above.
+
+```toml
+version = 1
+login = "my-login"
+pin_cwd = "~/vscode/my-personal-repo"
+
+[[destinations]]
+number = 1
+project_id = "PVT_first"
+
+[[destinations]]
+number = 2
+project_id = "PVT_second"
+```
+
+Run `pm-scaffold.py portfolio --json` daily to refresh the private
+`portfolio.json` in PM Flow's data directory. A complete scan replaces the snapshot
+atomically. A configuration, transport or pagination failure exits nonzero and
+preserves the previous snapshot. The JSON summary counts non-archived items,
+overdue follow-ups and boards. Review each finding by board number, item ID and key.
+
+The mirror binds confirmed cards with unique keys to their existing item and content
+IDs, including cards without a marker. Missing cards and key conflicts remain visible.
+Compare each changed card's saved `reference_values` with its latest `values`.
+Further scans retain outstanding differences until they revert or you acknowledge
+all reviewed field changes with `pm-scaffold.py portfolio --accept-fields TOKEN --json`.
+Use the `review_token` from the saved snapshot. A new observation that differs from
+that snapshot invalidates the token. Acknowledgment only updates the local field
+baseline. Identity conflicts and proposals remain visible. For issues and canonical
+PR evidence on cards in review, check the proposed action before changing the task.
+Only the pinned owner's repositories qualify. The scan never creates cards, changes
+GitHub fields or enqueues local task updates. Keep the task dispatcher enabled for
+publishing approved local changes to its configured pilot board.
+
+## Review a single portfolio change
+
+Use `portfolio-update` only for an adopted, confirmed card with a unique non-pilot
+key on an enrolled board. Keep `PM-N` items and issues already linked to local
+tasks in the task outbox. The portfolio command checks both identity and key,
+including archived duplicates. Review pending field changes before proposing edits.
+
+First preview a single field. Check the board, key, item ID and proposed value.
+Only the latest preview can be applied. Repeat the same arguments with its
+`review_token` to send the change once.
+
+```sh
+pm-scaffold.py portfolio-update 2 IMP-00 --next-step "Review the fixture" --json
+pm-scaffold.py portfolio-update 2 IMP-00 --next-step "Review the fixture" --apply TOKEN --json
+```
+
+Alternatively, preview `--state in_progress`. The state names match `task update`.
+The board must already have the required supporting fields for the target state,
+including evidence for review and for completing a draft. A linked issue can be
+marked done only when GitHub reports it closed as completed, which serves as its
+evidence. Done cards cannot be reopened here. Pausing the existing task dispatcher
+also blocks new portfolio sends.
+Next steps use plain text without URLs, local paths or credentials. The command
+never changes issue bodies, sub-issues or other board fields.
+
+A changed target or destination invalidates the review. The provider compares
+the card again before sending and checks the full readback. These checks and the
+mutation are separate requests, so avoid concurrent edits. After a
+confirmed change, scan again and review the difference against the prior snapshot.
+Never schedule `portfolio-update` as a background publisher.
+
+On `mutation_uncertain`, stop. The private `portfolio-write.json` in the PM data
+directory blocks new sends. Compare its item ID, field and proposed value with the
+card on GitHub. Wait for the outstanding request to settle, then run
+`pm-scaffold.py portfolio-update 2 IMP-00 --recover --json` with the affected
+board and key. Recovery only reads GitHub. It marks the local record recovered
+when the same card and all expected fields match. A mismatch leaves the attempt
+frozen for investigation. Keep the record and never retry an uncertain mutation.
+
 ## Optional scheduler on Linux
 
 After verifying manual sync and pause on the pilot, review the queue and use `pm-scaffold.py task mode --sync-mode auto --reviewed-queue`. A user timer can then invoke the same dispatcher. The service working directory must be an allowed context. If it is a personal non-Git directory, add an explicit `--category` to the invocation.

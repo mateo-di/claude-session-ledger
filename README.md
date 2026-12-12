@@ -1,6 +1,6 @@
-# claude-session-ledger
+# PM Flow
 
-A project manager for Claude Code that keeps a ledger of the projects you work on and the sessions you spend on them, without relying on the model to remember to do it. The plugin id is `pm-flow` and its CLI is `pm`.
+PM Flow is a project manager that keeps a ledger of the projects you work on and the sessions you spend on them, without relying on the model to remember to do it. Its Claude Code plugin id is `pm-flow` and its CLI is `pm`.
 
 - **Deterministic hooks own the session lifecycle.** `SessionStart`, `PostToolUse` and `SessionEnd` hooks (`bin/pm-hook`) bind each Claude session to a project, open and close its PM session, count commits and record the PR URL from `git`/`gh` calls, and recover sessions that never ended. Hooks never call a model themselves; `SessionStart` and `SessionEnd` start the detached journal worker, which does.
 - **One writer per artifact.** Every write to `.pm-state.json` goes through `pmflow/state.py` (used by the `pm` CLI and the hooks): locked and atomic. The journal worker writes `implementation-log.md`. Everything else has a single named owner, listed in [FLOW.md](FLOW.md) (invariant I1).
@@ -24,7 +24,7 @@ claude plugin marketplace add mateo-di/claude-session-ledger
 claude plugin install pm-flow@claude-session-ledger
 ```
 
-The marketplace is named `claude-session-ledger` and lists one plugin, `pm-flow`. To use the CLI outside Claude Code, put `bin/pm` on your `PATH`.
+PM Flow is distributed through the `claude-session-ledger` repository and marketplace, which lists one plugin, `pm-flow`. To use the CLI outside Claude Code, put `bin/pm` on your `PATH`.
 
 See [Personal task tracking](TASK-TRACKING.md) for setup, daily commands, and the optional GitHub Projects and agent integrations.
 
