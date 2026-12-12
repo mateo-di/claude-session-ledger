@@ -193,13 +193,16 @@ class TaskStore:
             sync = settings.get("sync_mode", "paused")
         return {"hook_mode": settings.get("hook_mode", "observe"), "sync_mode": sync}
 
-    def hook_state(self, destination: str, execution: Execution | None) -> tuple[str, dict | None]:
-        """Read the hook mode and its internal personal binding in a single snapshot."""
+    def hook_state(self, destination: str | None, execution: Execution | None) -> tuple[str, dict | None]:
+        """Read the hook mode and its internal personal binding in a single snapshot.
+
+        The binding counts only on the given destination; None accepts a binding on any destination.
+        """
         with self.transaction() as db:
             setting = db.execute("SELECT value FROM task_settings WHERE name='hook_mode'").fetchone()
             row = self._bound(db, execution, "personal") if execution is not None else None
         mode = setting["value"] if setting is not None else "observe"
-        return mode, dict(row) if row is not None and row["destination"] == destination else None
+        return mode, dict(row) if row is not None and destination in (None, row["destination"]) else None
 
     def set_modes(
         self, *, destination: str, hook_mode: str | None = None, sync_mode: str | None = None,
@@ -227,6 +230,29 @@ class TaskStore:
         if row is None:
             raise TaskError("task_not_found", "No task matches that reference.")
         return dict(row)
+
+    @staticmethod
+    def _locate(db: sqlite3.Connection, profile: str, reference: str) -> dict:
+        rows = db.execute(
+            "SELECT * FROM tasks WHERE profile=? AND (id=? OR task_key=? OR issue_url=?) ORDER BY rowid",
+            (profile, reference, reference.upper(), reference),
+        ).fetchall()
+        if not rows:
+            raise TaskError("task_not_found", "No task matches that reference.")
+        if len(rows) > 1:
+            raise TaskError("ambiguous_reference", "The reference matches tasks on several destinations.",
+                            [row["task_key"] for row in rows])
+        return dict(rows[0])
+
+    def locate(
+        self, profile: str, *, reference: str | None = None, execution: Execution | None = None,
+    ) -> dict | None:
+        """Find a task on any destination by reference, or the task an execution is bound to."""
+        with self.transaction() as db:
+            if reference is not None:
+                return self._locate(db, profile, reference)
+            row = self._bound(db, execution, profile) if execution is not None else None
+        return {key: value for key, value in dict(row).items() if key not in ("context_id", "frozen")} if row else None
 
     @staticmethod
     def _bound(db: sqlite3.Connection, execution: Execution, profile: str) -> sqlite3.Row | None:
@@ -272,19 +298,26 @@ class TaskStore:
         self, worker: Execution, parent: Execution, *, profile: str, destination: str, scope: str,
         context_id: str, expected_reference: str | None = None,
     ) -> dict:
+        with self.transaction(write=True) as db:
+            return self._inherit(db, worker, parent, profile=profile, destination=destination, scope=scope,
+                                 context_id=context_id, expected_reference=expected_reference)
+
+    def _inherit(
+        self, db: sqlite3.Connection, worker: Execution, parent: Execution, *, profile: str, destination: str,
+        scope: str, context_id: str, expected_reference: str | None = None,
+    ) -> dict:
         if worker == parent:
             raise TaskError("invalid_execution", "Worker and parent execution must be different.")
-        with self.transaction(write=True) as db:
-            task = self._bound(db, parent, profile)
-            if task is None or (task["destination"], task["scope"]) != (destination, scope):
-                raise TaskError("missing_binding", "Parent has no task in this scope.")
-            if task["context_id"].partition(":")[0] != context_id.partition(":")[0]:
-                raise TaskError("stale_binding", "Parent was bound under a different task policy.")
-            if expected_reference and expected_reference not in (task["id"], task["task_key"]):
-                raise TaskError("stale_binding", "Parent task changed before worker launch.")
-            result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen")}
-            self._bind(db, result, worker, context_id, frozen=True)
-            return result
+        task = self._bound(db, parent, profile)
+        if task is None or (task["destination"], task["scope"]) != (destination, scope):
+            raise TaskError("missing_binding", "Parent has no task in this scope.")
+        if task["context_id"].partition(":")[0] != context_id.partition(":")[0]:
+            raise TaskError("stale_binding", "Parent was bound under a different task policy.")
+        if expected_reference and expected_reference not in (task["id"], task["task_key"]):
+            raise TaskError("stale_binding", "Parent task changed before worker launch.")
+        result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen")}
+        self._bind(db, result, worker, context_id, frozen=True)
+        return result
 
     @staticmethod
     def _request(
@@ -326,6 +359,21 @@ class TaskStore:
         distinct_reason: str | None = None, execution: Execution | None = None,
         origin: QueueOrigin | None = None,
     ) -> dict:
+        with self.transaction(write=True) as db:
+            return self._capture(
+                db, profile=profile, destination=destination, scope=scope, context_id=context_id,
+                project=project, title=title, next_step=next_step, issue_url=issue_url, state=state,
+                request_id=request_id, distinct_from=distinct_from, distinct_reason=distinct_reason,
+                execution=execution, origin=origin,
+            )
+
+    def _capture(
+        self, db: sqlite3.Connection, *, profile: str, destination: str, scope: str, context_id: str,
+        project: str, title: str, next_step: str, issue_url: str | None = None, state: str = "in_progress",
+        request_id: str | None = None, distinct_from: list[str] | None = None,
+        distinct_reason: str | None = None, execution: Execution | None = None,
+        origin: QueueOrigin | None = None,
+    ) -> dict:
         if not title.strip() or not next_step.strip() or not project.strip():
             raise TaskError("required_fields", "Title, project or category, and next step are required.")
         if state not in ("pending", "in_progress"):
@@ -335,58 +383,57 @@ class TaskStore:
             "capture", destination, scope, project, title, next_step, issue_url, state,
             sorted(distinct_from or []), distinct_reason,
         ]).encode()).hexdigest()
-        with self.transaction(write=True) as db:
-            existing = self._request(db, profile, destination, request_id, digest)
-            if existing:
-                task = self._task(db, profile, destination, existing)
-                # A replay can attach a fresh execution without restoring an older binding.
-                if execution and self._bound(db, execution, profile) is None:
-                    self._bind(db, task, execution, context_id)
-                return task
-            if issue_url:
-                row = db.execute(
-                    "SELECT * FROM tasks WHERE destination=? AND issue_url=?", (destination, issue_url),
-                ).fetchone()
-                if row:
-                    if row["profile"] != profile:
-                        raise TaskError("scope_mismatch", "The issue belongs to another task scope.")
-                    task = dict(row)
-                    self._check_scope(task, scope)
-                    self._bind(db, task, execution, context_id)
-                    self._remember(db, task, request_id, digest)
-                    return task
-            candidates = [
-                row[0] for row in db.execute(
-                    """SELECT task_key FROM tasks WHERE profile=? AND destination=? AND scope=?
-                       AND project=? AND title_key=? AND state!='done' ORDER BY rowid""",
-                    (profile, destination, scope, project, title_key),
-                )
-            ]
-            if (candidates or distinct_from or distinct_reason) and (
-                not distinct_reason or set(distinct_from or []) != set(candidates) or not candidates
-            ):
-                raise TaskError("candidate_conflict", "Select an existing task or explicitly distinguish it.", candidates)
-            number = int(_settings(db).get("sequence", "0")) + 1
-            _set_setting(db, "sequence", str(number))
-            today = self.now()
-            started = today.isoformat() if state == "in_progress" else None
-            task = {
-                "id": str(uuid4()), "task_key": f"PM-{number}", "profile": profile,
-                "destination": destination, "scope": scope, "project": project, "title": title,
-                "title_key": title_key, "issue_url": issue_url, "revision": 1, "state": state,
-                "next_step": next_step, "blocker": None, "unblock": None, "pause_reason": None,
-                "evidence": None, "started_on": started, "progressed_on": started,
-                "followup_on": _followup(today) if started else None, "pause_review_on": None, "closed_on": None,
-            }
-            db.execute(
-                """INSERT INTO tasks VALUES (:id,:task_key,:profile,:destination,:scope,:project,:title,
-                   :title_key,:issue_url,:revision,:state,:next_step,:blocker,:unblock,:pause_reason,:evidence,
-                   :started_on,:progressed_on,:followup_on,:pause_review_on,:closed_on)""", task,
-            )
-            self._queue(db, task, context_id, origin)
-            self._bind(db, task, execution, context_id)
-            self._remember(db, task, request_id, digest)
+        existing = self._request(db, profile, destination, request_id, digest)
+        if existing:
+            task = self._task(db, profile, destination, existing)
+            # A replay can attach a fresh execution without restoring an older binding.
+            if execution and self._bound(db, execution, profile) is None:
+                self._bind(db, task, execution, context_id)
             return task
+        if issue_url:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE destination=? AND issue_url=?", (destination, issue_url),
+            ).fetchone()
+            if row:
+                if row["profile"] != profile:
+                    raise TaskError("scope_mismatch", "The issue belongs to another task scope.")
+                task = dict(row)
+                self._check_scope(task, scope)
+                self._bind(db, task, execution, context_id)
+                self._remember(db, task, request_id, digest)
+                return task
+        candidates = [
+            row[0] for row in db.execute(
+                """SELECT task_key FROM tasks WHERE profile=? AND destination=? AND scope=?
+                   AND project=? AND title_key=? AND state!='done' ORDER BY rowid""",
+                (profile, destination, scope, project, title_key),
+            )
+        ]
+        if (candidates or distinct_from or distinct_reason) and (
+            not distinct_reason or set(distinct_from or []) != set(candidates) or not candidates
+        ):
+            raise TaskError("candidate_conflict", "Select an existing task or explicitly distinguish it.", candidates)
+        number = int(_settings(db).get("sequence", "0")) + 1
+        _set_setting(db, "sequence", str(number))
+        today = self.now()
+        started = today.isoformat() if state == "in_progress" else None
+        task = {
+            "id": str(uuid4()), "task_key": f"PM-{number}", "profile": profile,
+            "destination": destination, "scope": scope, "project": project, "title": title,
+            "title_key": title_key, "issue_url": issue_url, "revision": 1, "state": state,
+            "next_step": next_step, "blocker": None, "unblock": None, "pause_reason": None,
+            "evidence": None, "started_on": started, "progressed_on": started,
+            "followup_on": _followup(today) if started else None, "pause_review_on": None, "closed_on": None,
+        }
+        db.execute(
+            """INSERT INTO tasks VALUES (:id,:task_key,:profile,:destination,:scope,:project,:title,
+               :title_key,:issue_url,:revision,:state,:next_step,:blocker,:unblock,:pause_reason,:evidence,
+               :started_on,:progressed_on,:followup_on,:pause_review_on,:closed_on)""", task,
+        )
+        self._queue(db, task, context_id, origin)
+        self._bind(db, task, execution, context_id)
+        self._remember(db, task, request_id, digest)
+        return task
 
     def get(self, profile: str, destination: str, reference: str) -> dict:
         with self.transaction() as db:
@@ -457,29 +504,40 @@ class TaskStore:
         reopen: bool = False, progress: bool = False, origin: QueueOrigin | None = None,
     ) -> dict:
         with self.transaction(write=True) as db:
-            task = self._task(db, profile, destination, reference)
-            self._check_scope(task, scope)
-            if execution is not None:
-                bound = self._bound(db, execution, profile)
-                if bound is None or (bound["id"], bound["context_id"]) != (task["id"], context_id):
-                    raise TaskError("missing_binding", "Bind this task to the execution before updating it.")
-            digest = hashlib.sha256(_json([
-                "update", destination, scope, task["id"], changes, reopen, progress,
-            ]).encode()).hexdigest()
-            if self._request(db, profile, destination, request_id, digest):
-                return task
-            new = self._changes(task, changes, reopen=reopen, progress=progress)
-            if new != task:
-                new["revision"] += 1
-                db.execute(
-                    """UPDATE tasks SET revision=:revision,state=:state,next_step=:next_step,blocker=:blocker,
-                       unblock=:unblock,pause_reason=:pause_reason,evidence=:evidence,started_on=:started_on,
-                       progressed_on=:progressed_on,followup_on=:followup_on,pause_review_on=:pause_review_on,
-                       closed_on=:closed_on WHERE id=:id""", new,
-                )
-                self._queue(db, new, context_id, origin)
-            self._remember(db, new, request_id, digest)
-            return new
+            return self._update(
+                db, reference, profile=profile, destination=destination, scope=scope, context_id=context_id,
+                changes=changes, execution=execution, request_id=request_id, reopen=reopen,
+                progress=progress, origin=origin,
+            )
+
+    def _update(
+        self, db: sqlite3.Connection, reference: str, *, profile: str, destination: str, scope: str,
+        context_id: str, changes: dict, execution: Execution | None = None, request_id: str | None = None,
+        reopen: bool = False, progress: bool = False, origin: QueueOrigin | None = None,
+    ) -> dict:
+        task = self._task(db, profile, destination, reference)
+        self._check_scope(task, scope)
+        if execution is not None:
+            bound = self._bound(db, execution, profile)
+            if bound is None or (bound["id"], bound["context_id"]) != (task["id"], context_id):
+                raise TaskError("missing_binding", "Bind this task to the execution before updating it.")
+        digest = hashlib.sha256(_json([
+            "update", destination, scope, task["id"], changes, reopen, progress,
+        ]).encode()).hexdigest()
+        if self._request(db, profile, destination, request_id, digest):
+            return task
+        new = self._changes(task, changes, reopen=reopen, progress=progress)
+        if new != task:
+            new["revision"] += 1
+            db.execute(
+                """UPDATE tasks SET revision=:revision,state=:state,next_step=:next_step,blocker=:blocker,
+                   unblock=:unblock,pause_reason=:pause_reason,evidence=:evidence,started_on=:started_on,
+                   progressed_on=:progressed_on,followup_on=:followup_on,pause_review_on=:pause_review_on,
+                   closed_on=:closed_on WHERE id=:id""", new,
+            )
+            self._queue(db, new, context_id, origin)
+        self._remember(db, new, request_id, digest)
+        return new
 
     def list(
         self, profile: str, destination: str, *, view: str = "all", scope: str | None = None,

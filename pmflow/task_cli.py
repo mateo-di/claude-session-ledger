@@ -1,6 +1,7 @@
 """The local pm task subcommands and their structured output."""
 
 import argparse
+import inspect
 import json
 import math
 import os
@@ -9,10 +10,14 @@ import sqlite3
 import stat
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pmflow import paths
 from pmflow.task_policy import IDENTIFIER, TEXT_FIELDS, TaskContext, TaskPolicy
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
+
+if TYPE_CHECKING:
+    from pmflow.task_sync import TaskSync
 
 HOOK_CLIENTS = (
     "codex", "claude", "opencode", "agy", "gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok",
@@ -129,6 +134,45 @@ def _project(explicit: str | None, context: TaskContext, policy: TaskPolicy) -> 
     return project.relative_to(root).as_posix()
 
 
+def _project_routes(policy: TaskPolicy) -> bool:
+    """Whether the policy routes each stored PM project to its own destination.
+
+    A policy without project routes keeps its single destination for every task.
+    """
+    return "project" in inspect.signature(policy.context).parameters
+
+
+def _route(policy: TaskPolicy, context: TaskContext, project: str, targets: tuple = ()) -> TaskContext:
+    """The context on the destination the policy routes the stored PM project to."""
+    if not _project_routes(policy):
+        return context
+    return policy.context(context.cwd, category=context.category, targets=targets, project=project)
+
+
+def _existing(
+    store: TaskStore, policy: TaskPolicy, context: TaskContext, targets: tuple = (), *,
+    reference: str | None = None, execution: Execution | None = None,
+) -> TaskContext:
+    """Keep an existing task on the route of its own project, wherever the current directory routes."""
+    if not _project_routes(policy):
+        return context
+    task = store.locate(context.profile, reference=reference, execution=execution)
+    if task is None:
+        return context
+    routed = _route(policy, context, task["project"], targets)
+    if routed.destination != task["destination"]:
+        raise TaskError("route_changed", "The task's project now routes to another destination.")
+    return routed
+
+
+def _drain(sync: "TaskSync", context: TaskContext, automatic: bool) -> dict:
+    """Drain every configured destination when synchronization supports it, else the context's one."""
+    destination = inspect.signature(sync.sync).parameters.get("destination")
+    if destination is not None and destination.default is not inspect.Parameter.empty:
+        return sync.sync(context.profile, automatic=automatic)
+    return sync.sync(context.profile, context.destination, automatic=automatic)
+
+
 def _public(task: dict) -> dict:
     return {key: value for key, value in task.items() if key not in ("scope", "title_key")}
 
@@ -148,23 +192,38 @@ def _run(args: argparse.Namespace) -> dict:
         return {"modes": modes, "hooks": _hook_observations(modes["hook_mode"])}
 
     policy = TaskPolicy.load()
-    context = policy.context(Path.cwd(), category=args.category, targets=tuple(args.target))
+    targets = tuple(args.target)
+    context = policy.context(Path.cwd(), category=args.category, targets=targets)
     binding = _execution(args)
-    scope = context.store_args()
     reference = getattr(args, "reference", None)
     if reference and reference.startswith("https://"):
         reference = policy.issue_url(reference, context)
     if getattr(args, "request_id", None) is not None and not IDENTIFIER.fullmatch(args.request_id):
         raise TaskError("invalid_request_id", "The request ID must contain only letters, digits, dots, underscores or dashes.")
+    if reference or (command == "status" and binding):
+        context = _existing(store, policy, context, targets, reference=reference, execution=binding)
+    scope = context.store_args()
+
+    if command == "coordinate":
+        from pmflow.coordination import apply
+
+        try:
+            signal = json.loads(args.signal)
+        except ValueError:
+            raise TaskError("invalid_signal", "The coordinator signal must be a JSON object.") from None
+        result = apply(signal, store=store, policy=policy, context=context, execution=binding, targets=targets)
+        return {**result, "task": _public(result["task"]) if result["task"] else None}
 
     if command in ("start", "link"):
         issue = policy.issue_url(args.issue, context) if command == "link" else None
         reason = policy.text("distinct_reason", args.distinct_reason) if args.distinct_reason else None
+        project = _project(args.project, context, policy)
+        routed = _route(policy, context, project, targets)
         task = store.capture(
-            **scope, project=_project(args.project, context, policy),
+            **routed.store_args(), project=project,
             title=policy.text("title", args.title), next_step=policy.text("next_step", args.next_step),
             issue_url=issue, state=args.state, request_id=args.request_id,
-            distinct_from=args.distinct_from, distinct_reason=reason, execution=binding, origin=context.origin,
+            distinct_from=args.distinct_from, distinct_reason=reason, execution=binding, origin=routed.origin,
         )
         return {"task": _public(task)}
 
@@ -188,7 +247,7 @@ def _run(args: argparse.Namespace) -> dict:
     if command == "status":
         task = (store.resume(reference, **scope) if reference else
                 store.binding(binding, **scope) if binding else None)
-        modes = store.modes(context.destination)
+        modes = store.modes(policy.destination)
         return {"task": _public(task) if task else None,
                 "sync_status": TaskSync(store).status(task["id"], task["revision"]) if task else None,
                 "modes": modes, "hooks": _hook_observations(modes["hook_mode"])}
@@ -211,7 +270,7 @@ def _run(args: argparse.Namespace) -> dict:
             return sync.check()
         if args.audit is not None:
             return sync.audit(context.profile, context.destination, after=args.audit)
-        return sync.sync(context.profile, context.destination, automatic=args.automatic)
+        return _drain(sync, context, args.automatic)
 
     if command == "reconcile":
         task = store.resume(reference, **scope)
@@ -304,6 +363,9 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     command("open", "Return the existing issue or the board URL plus local key").add_argument("reference")
     command("status", "Show the current or a specified task").add_argument("reference", nargs="?")
     command("diagnose", "Report local modes and last recognized task hook observations")
+    command("coordinate", "Apply a coordinator lifecycle signal locally").add_argument(
+        "signal", help="Version 1 JSON signal: start, resume, delegate, progress, block or close",
+    )
     command("list", "List tasks on the configured board").add_argument("--view", choices=VIEWS, default="all")
     command("queue", "Inspect the outbound queue without sending")
     sync_mode = command("sync", "Synchronize pending tasks with the configured board").add_mutually_exclusive_group()
