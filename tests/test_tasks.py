@@ -94,6 +94,16 @@ class TaskStoreTest(unittest.TestCase):
         self.assertEqual(self.store.hook_state("board", None), ("enforce", None))
         self.assertEqual([item["revision"] for item in self.store.queue("personal", "board")], [1])
 
+    def test_hook_state_without_destination_reads_the_binding_on_any_destination(self):
+        task = self.capture(execution=self.parent)
+        self.assertEqual(self.store.hook_state("different-board", self.parent), ("observe", None))
+        mode, binding = self.store.hook_state(None, self.parent)
+        self.assertEqual(
+            (mode, binding["id"], binding["destination"], binding["project"], binding["context_id"]),
+            ("observe", task["id"], "board", "fixtures", "worktree-a"),
+        )
+        self.assertEqual(self.store.hook_state(None, None), ("observe", None))
+
     def test_transitions_dates_and_retry(self):
         task = self.capture()
         key = task["task_key"]

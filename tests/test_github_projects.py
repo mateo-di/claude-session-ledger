@@ -270,6 +270,21 @@ class TestGitHubProjects(unittest.TestCase):
         )
         self.assertEqual("after", gateway.call_args.args[1]["after"])
 
+    def test_read_page_returns_complete_managed_values_and_continuation(self):
+        projects, gateway = self.provider(
+            board_result(),
+            envelope(node={"items": page([item()], "more")}),
+            envelope(node=item(values=[field_value("next_step", "Check the result")])),
+            board_result(),
+            envelope(node={"items": page([])}),
+        )
+        first = projects.read_page()
+        self.assertEqual(first.next_cursor, "more")
+        self.assertEqual(first.items[0].values, {"next_step": "Check the result"})
+        last = projects.read_page(first.next_cursor)
+        self.assertEqual((last.items, last.next_cursor), ((), None))
+        self.assertEqual(gateway.call_args.args[1]["after"], "more")
+
     def test_find_issue_uses_content_identity_and_returns_multiple_matches(self):
         projects, _ = self.provider(
             board_result(),

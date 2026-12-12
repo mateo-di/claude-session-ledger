@@ -13,6 +13,20 @@ from pathlib import Path
 from threading import Event, current_thread
 from unittest.mock import patch
 
+from test_github_projects import (
+    ISSUE_ID as GRAPHQL_ISSUE_ID,
+)
+from test_github_projects import (
+    OPTIONS,
+    PROJECT_ID,
+    PROJECT_URL,
+    board_result,
+    envelope,
+    field_value,
+    item,
+    page,
+)
+
 from pmflow.github_projects import (
     Board,
     ConcurrentEdit,
@@ -23,7 +37,8 @@ from pmflow.github_projects import (
 )
 from pmflow.task_cli import _hook_observations
 from pmflow.task_policy import TaskPolicy
-from pmflow.task_store import TaskError, TaskStore
+from pmflow.task_provider import ItemPage, ProviderConnection, ProviderPlugin
+from pmflow.task_store import STATES, Execution, TaskError, TaskStore
 from pmflow.task_sync import TaskSync
 
 DESTINATION = "fixture-board"
@@ -39,10 +54,13 @@ class Interrupted(Exception):
 
 
 class FakeBoard:
-    def __init__(self):
+    def __init__(self, board_id="PVT_fixture", url=BOARD_URL):
+        self.board_id = board_id
+        self.url = url
         self.items = {}
         self.bodies = {}
         self.calls = []
+        self.verifications = 0
         self.before_dispatch = None
         self.before_write = None
         self.after_write = None
@@ -51,9 +69,16 @@ class FakeBoard:
         self.can_update = True
 
     def verify(self):
+        self.verifications += 1
         if self.before_verify:
             self.before_verify()
-        return Board("PVT_fixture", BOARD_URL, {}, self.can_update)
+        return Board(self.board_id, self.url, {}, self.can_update)
+
+    def read_page(self, cursor=None):
+        start = int(cursor or 0)
+        items = tuple(self.items)
+        return ItemPage(tuple(self.get_item(key) for key in items[start:start + 1]),
+                        str(start + 1) if start + 1 < len(items) else None)
 
     def get_item(self, item_id):
         item = self.items[item_id]
@@ -108,8 +133,9 @@ class FakeBoard:
         return item
 
     def set_field(self, item_id, field, value, *, expected=None, before_send=None):
-        if self.get_item(item_id) != expected:
-            raise ConcurrentEdit(self.get_item(item_id))
+        current = self.get_item(item_id)
+        if expected is None or current.fingerprint != expected.fingerprint:
+            raise ConcurrentEdit(current)
         self._before(field, value, before_send)
         item = self.items[item_id]
         fields = dict(item.values)
@@ -126,7 +152,7 @@ class FakeBoard:
         self.items[item.id] = replace(item, values={**item.values, field: value})
 
 
-class TaskSyncTest(unittest.TestCase):
+class TaskSyncFixture(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -192,6 +218,8 @@ class TaskSyncTest(unittest.TestCase):
     def remote_values(self):
         return next(iter(self.remote.items.values())).values
 
+
+class TaskSyncTest(TaskSyncFixture):
     def test_modes_are_independent_and_sync_is_explicit(self):
         task = self.capture()
         self.assertEqual(self.engine.status(task["id"], task["revision"]), "pending")
@@ -227,6 +255,7 @@ class TaskSyncTest(unittest.TestCase):
         self.remote.before_write = None
         self.assertEqual(self.sync(engine=incoming)[-1]["detail"], "creation_match_not_found")
         self.assertEqual(self.remote.calls, [("create_draft", "Check a design")])
+
         marker = f"PM Flow task UUID: {task['id']}"
         near = Item("near", "draft-near", "DraftIssue", None, False)
         self.remote.items[near.id] = near
@@ -606,6 +635,32 @@ class TaskSyncTest(unittest.TestCase):
         self.assertEqual(self.sync()[-1]["detail"], "queued_context_revoked")
         self.assertEqual(self.remote.calls, [])
 
+    def test_new_revision_cannot_redirect_a_legacy_capture_before_first_sync(self):
+        task = self.capture()
+        self.mode("manual")
+        original = self.settings.read_text()
+        other_url = "https://github.com/users/other/projects/4"
+        self.settings.write_text(original.replace(BOARD_URL, other_url)
+                                 .replace('"example"', '"other"').replace('"PVT_fixture"', '"PVT_other"'))
+        self.context = TaskPolicy.load().context(self.personal, category="research")
+        self.update(task, next_step="Progress recorded before first sync")
+        other_board = FakeBoard("PVT_other", other_url)
+
+        def connect(config):
+            self.assertEqual((config.login, config.project_id), ("other", "PVT_other"))
+            return other_board
+
+        result = self.sync(engine=TaskSync(self.store, connect))[-1]
+        self.assertEqual((result["status"], result["detail"]), ("blocked", "queued_context_revoked"))
+        self.assertEqual(other_board.verifications, 0)
+        self.assertEqual(other_board.calls, [])
+
+        self.settings.write_text(original)
+        self.context = TaskPolicy.load().context(self.personal, category="research")
+        self.update(task, next_step="Progress under the original account")
+        self.assertEqual(self.sync()[-1]["status"], "synced")
+        self.assertEqual(self.remote_values()["next_step"], "Progress under the original account")
+
     def test_revocation_after_intent_during_provider_preflight_stops_send(self):
         self.capture()
         self.mode("manual")
@@ -743,3 +798,301 @@ class TaskSyncTest(unittest.TestCase):
         self.mode("auto")
         self.assertEqual(self.sync(automatic=True, engine=self.new_engine())[-1]["detail"], "remote_fields_changed")
         self.assertEqual(self.remote.calls, [("create_draft", "Check a design")])
+
+
+class GraphQLBoard:
+    def __init__(self):
+        self.items = {}
+        self.values = {}
+        self.calls = []
+        self.requests = 0
+        self.login = "example"
+        self.available = True
+        self.lose_create_response = False
+
+    def request(self, config, query, variables):
+        assert config.project_id == PROJECT_ID and config.login == "example"
+        self.requests += 1
+        if not self.available:
+            raise ReadError
+        if "query PMBoard(" in query:
+            return board_result(login=self.login)
+        if "query PMItems(" in query:
+            if variables["after"] is None:
+                return envelope(node={"items": page([], "items")})
+            return envelope(node={"items": page(list(self.items.values()))})
+        if "query PMItem(" in query:
+            key = variables["item"]
+            row = self.items.get(key)
+            return envelope(node={**row, "fieldValues": page(list(self.values[key].values()))} if row else None)
+        if "query PMIssue(" in query:
+            return envelope(repository={"issue": {"id": GRAPHQL_ISSUE_ID, "url": ISSUE_URL}})
+        if "query PMIssueNode(" in query:
+            return envelope(node={"__typename": "Issue", "id": GRAPHQL_ISSUE_ID, "url": ISSUE_URL})
+
+        operation = query.split("(input:", 1)[0].split()[-1]
+        inputs = variables["input"]
+        assert inputs["projectId"] == PROJECT_ID
+        self.calls.append(operation)
+        if operation in ("addProjectV2DraftIssue", "addProjectV2ItemById"):
+            key = f"item-{len(self.items) + 1}"
+            draft = operation == "addProjectV2DraftIssue"
+            row = item(draft=draft, item_id=key, body=inputs.get("body"))
+            if draft:
+                row["content"]["id"] = f"draft-{len(self.items) + 1}"
+            self.items[key] = row
+            self.values[key] = {}
+            if self.lose_create_response:
+                self.lose_create_response = False
+                raise ReadError
+            return envelope(**{operation: {"projectItem" if draft else "item": row}})
+
+        key = inputs["itemId"]
+        field = inputs["fieldId"].removeprefix("F_")
+        if operation == "clearProjectV2ItemFieldValue":
+            self.values[key].pop(field, None)
+        else:
+            assert operation == "updateProjectV2ItemFieldValue"
+            supplied = inputs["value"]
+            if field in OPTIONS:
+                option_id = supplied["singleSelectOptionId"]
+                name = OPTIONS[field][int(option_id.rsplit("_", 1)[1])]
+                value = field_value(field, name, value_type="SingleSelect", response_key="name", option_id=option_id)
+            elif field.endswith("_on"):
+                value = field_value(field, supplied["date"], value_type="Date", response_key="date")
+            else:
+                value = field_value(field, supplied["text"])
+            self.values[key][field] = value
+        return envelope(**{operation: {"projectV2Item": self.items[key]}})
+
+
+class ProviderRoutingTest(TaskSyncFixture):
+    fake_destination = "sandbox-board"
+    fake_target = "mock-board-id"
+    fake_url = "https://tracker.example/board/sandbox"
+
+    def setUp(self):
+        super().setUp()
+        self.github = GraphQLBoard()
+        patcher = patch("pmflow.github_projects._gh_request", self.github.request)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fake = FakeBoard(self.fake_target, self.fake_url)
+        self.fake_account = "fixture-account"
+        self.capabilities = frozenset({"search", "read", "create", "link", "update"})
+        self.fake_states = {state: f"mock:{state}" for state in STATES}
+        settings = self.settings.read_text().replace(BOARD_URL, PROJECT_URL).replace("number = 4", "number = 7")
+        self.settings.write_text(settings.replace("PVT_fixture", PROJECT_ID) + f'''
+[[destinations]]
+id = "{self.fake_destination}"
+profile = "personal"
+provider = "fixture"
+version = 1
+account = "fixture-account"
+target = "{self.fake_target}"
+board_url = "{self.fake_url}"
+
+[project_destinations]
+"team/mock-project" = "{self.fake_destination}"
+''')
+
+    def _connect_fake(self, route, excluded_roots):
+        if route.account != self.fake_account:
+            raise ConfigurationError
+        return ProviderConnection(
+            self.fake, self.capabilities, self.fake_states, "staging", "published", (route.account, route.target),
+        )
+
+    def engine_v1(self):
+        return TaskSync(self.store, providers={"fixture": ProviderPlugin(1, self._connect_fake)})
+
+    def context_for(self, project):
+        return TaskPolicy.load().context(self.personal, category="research", project=project)
+
+    def capture_for(self, project, **kwargs):
+        context = self.context_for(project)
+        return self.store.capture(
+            **context.store_args(), origin=context.origin, project=project,
+            title="Run acceptance checks", next_step="Collect the results", **kwargs,
+        )
+
+    def update_for(self, task, **changes):
+        context = self.context_for(task["project"])
+        return self.store.update(task["id"], **context.store_args(), origin=context.origin, changes=changes)
+
+    def drain(self):
+        result = self.engine_v1().sync("personal", automatic=True)
+        return {key: value["operations"][-1] for key, value in result["destinations"].items()
+                if value["operations"]}
+
+    def test_explicit_github_route_uses_the_registered_adapter(self):
+        settings = self.settings.read_text().replace(f'board_url = "{PROJECT_URL}"\n', "", 1)
+        root, legacy = settings.split("[github]\n", 1)
+        _, routes = legacy.split("[[destinations]]", 1)
+        self.settings.write_text(root + f'''
+[[destinations]]
+id = "{DESTINATION}"
+profile = "personal"
+provider = "github-projects"
+version = 1
+account = "example"
+target = "{PROJECT_ID}"
+board_url = "{PROJECT_URL}"
+[destinations.options]
+owner = "example"
+number = 7
+pin_cwd = {json.dumps(str(self.context.cwd))}
+[[destinations]]{routes}''')
+        task = self.capture_for("github-project")
+        self.mode("auto")
+        check = self.engine_v1().check()
+        self.assertEqual((check["provider"], check["version"], check["project_id"]), ("github-projects", 1, PROJECT_ID))
+        self.assertEqual(self.drain()[DESTINATION]["status"], "synced")
+        self.assertEqual(self.github.values["item-1"]["task_key"]["text"], task["task_key"])
+
+    def test_real_projects_adapter_and_fake_run_the_same_checkpoint_sequence(self):
+        projects = ("github-project", "team/mock-project")
+
+        def capture(index):
+            project = projects[index]
+            parent = Execution("codex", f"fixture-{index}", "parent")
+            return self.capture_for(project, request_id=f"stable-work-{index}", execution=parent, state="pending")
+
+        with ThreadPoolExecutor(max_workers=2) as coordinators:
+            first, second = coordinators.map(capture, (0, 0))
+            self.assertEqual(first["id"], second["id"])
+            first, second = coordinators.map(capture, (1, 1))
+            self.assertEqual(first["id"], second["id"])
+        tasks = [capture(0), capture(1)]
+        self.assertNotEqual(tasks[0]["id"], tasks[1]["id"])
+        for index, task in enumerate(tasks):
+            scope = self.context_for(task["project"]).store_args()
+            parent = Execution("codex", f"fixture-{index}", "parent")
+            for name in ("worker-a", "worker-b"):
+                worker = Execution("codex", f"fixture-{index}", name)
+                self.store.inherit(worker, parent, **scope, expected_reference=task["task_key"])
+                self.assertEqual(self.store.binding(worker, **scope)["id"], task["id"])
+            resumed = Execution("claude", f"after-interruption-{index}", "resume")
+            self.assertEqual(self.store.resume(task["task_key"], **scope, execution=resumed)["id"], task["id"])
+        self.assertEqual(self.github.requests, 0)
+        self.assertEqual(self.fake.verifications, 0)
+
+        self.mode("auto")
+        transitions = (
+            ("pending", {}), ("in_progress", {"state": "in_progress"}),
+            ("blocked", {"state": "blocked", "blocker": "Missing fixture", "unblock": "Fixture arrives"}),
+            ("in_review", {"state": "in_review", "evidence": "Fixture checked"}),
+            ("done", {"state": "done", "evidence": "Acceptance checks passed"}),
+        )
+        for state, changes in transitions:
+            if changes:
+                tasks = [self.update_for(task, **changes) for task in tasks]
+            result = self.drain()
+            self.assertEqual({row["status"] for row in result.values()}, {"synced"})
+            self.assertEqual({row["item_id"] for row in result.values()}, {"item-1"})
+            self.assertEqual(self.github.values["item-1"]["state"]["name"], OPTIONS["state"][STATES.index(state)])
+            self.assertEqual(self.fake.get_item("item-1").values["state"], self.fake_states[state])
+        self.assertEqual(self.github.calls.count("addProjectV2DraftIssue"), 1)
+        self.assertEqual([step for step, _ in self.fake.calls].count("create_draft"), 1)
+        self.assertEqual(self.engine_v1().check(self.fake_destination)["provider"], "fixture")
+
+    def test_lost_creates_reconcile_and_keep_healthy_destination_moving(self):
+        self.capture_for("github-project")
+        self.capture_for("team/mock-project")
+        self.mode("auto")
+        self.github.lose_create_response = True
+
+        def lose_create(step, remote):
+            if step == "create_draft":
+                raise MutationUncertain
+
+        self.fake.after_write = lose_create
+        self.assertEqual({row["status"] for row in self.drain().values()}, {"review"})
+
+        self.github.available = False
+        second = self.drain()
+        self.assertEqual(second[DESTINATION]["status"], "review")
+        self.assertEqual(second[self.fake_destination]["status"], "synced")
+        self.github.available = True
+        self.assertEqual({row["status"] for row in self.drain().values()}, {"synced"})
+        self.assertEqual(self.github.calls.count("addProjectV2DraftIssue"), 1)
+        self.assertEqual([step for step, _ in self.fake.calls].count("create_draft"), 1)
+        with self.store.transaction() as db:
+            rows = db.execute("SELECT result FROM task_delivery_attempts WHERE step='create_draft'").fetchall()
+        self.assertEqual([row["result"] for row in rows], ["reconciled", "reconciled"])
+
+    def test_project_account_change_cannot_send_pending_or_newer_revision_to_reused_route(self):
+        self.capture_for("github-project")
+        task = self.capture_for("team/mock-project")
+        self.mode("auto")
+        settings = self.settings.read_text()
+
+        def revoke(step, value):
+            self.fake.before_dispatch = None
+            self.settings.write_text(settings.replace('account = "fixture-account"', 'account = "different"'))
+
+        self.fake.before_dispatch = revoke
+        first = self.drain()
+        self.assertEqual(first[DESTINATION]["status"], "synced")
+        self.assertEqual(first[self.fake_destination]["detail"], "queued_context_revoked")
+        self.assertEqual(self.fake.calls, [])
+        self.fake_account = "different"
+        self.update_for(task, next_step="Reviewed the queued change")
+        self.assertEqual(self.drain()[self.fake_destination]["detail"], "queued_context_revoked")
+        self.assertEqual(self.fake.calls, [])
+
+    def test_fresh_checkpoint_can_reauthorize_settings_for_the_same_identity(self):
+        task = self.capture_for("team/mock-project")
+        self.mode("auto")
+        self.settings.write_text(self.settings.read_text().replace(
+            f'board_url = "{self.fake_url}"', f'board_url = "{self.fake_url}"\noptions = {{ label = "Research" }}',
+        ))
+        self.assertEqual(self.drain()[self.fake_destination]["detail"], "queued_context_revoked")
+        self.assertEqual(self.fake.calls, [])
+        self.update_for(task, next_step="Rerun the acceptance checks")
+        self.assertEqual(self.drain()[self.fake_destination]["status"], "synced")
+
+    def test_wrong_viewer_and_external_edit_are_visible_without_cross_destination_writes(self):
+        github_task = self.capture_for("github-project", issue_url=ISSUE_URL)
+        fake_task = self.capture_for("team/mock-project", issue_url=ISSUE_URL)
+        self.mode("auto")
+        self.github.login = "wrong-viewer"
+        first = self.drain()
+        self.assertEqual(first[DESTINATION]["detail"], "github_configuration")
+        self.assertEqual(first[self.fake_destination]["status"], "synced")
+        self.assertEqual(self.github.calls, [])
+        self.github.login = "example"
+        self.assertEqual(self.drain()[DESTINATION]["status"], "synced")
+        self.assertEqual(self.github.calls.count("addProjectV2ItemById"), 1)
+        self.assertEqual([step for step, _ in self.fake.calls].count("link_issue"), 1)
+
+        self.github.values["item-1"]["next_step"] = field_value("next_step", "External GitHub edit")
+        self.fake.change("next_step", "External fake edit")
+        self.update_for(github_task, next_step="Local GitHub follow-up")
+        self.update_for(fake_task, next_step="Local fake follow-up")
+        sent = len(self.github.calls), len(self.fake.calls)
+        second = self.drain()
+        self.assertEqual({row["detail"] for row in second.values()}, {"remote_fields_changed"})
+        self.assertEqual({row["status"] for row in second.values()}, {"conflict"})
+        self.assertEqual((len(self.github.calls), len(self.fake.calls)), sent)
+        review = self.engine_v1().reconcile(fake_task["id"], self.fake_destination)
+        self.assertEqual(review["observed"]["next_step"], "External fake edit")
+
+    def test_incompatible_version_or_operation_stays_visible_before_writes(self):
+        settings = self.settings.read_text()
+        self.settings.write_text(settings.replace("version = 1", "version = 2"))
+        self.capture_for("team/mock-project")
+        self.mode("auto")
+        self.assertEqual(self.drain()[self.fake_destination]["detail"], "unsupported_provider_version")
+        self.assertEqual(self.fake.calls, [])
+
+        self.settings.write_text(settings)
+        context = self.context_for("team/mock-project")
+        task = self.store.capture(
+            **context.store_args(), origin=context.origin, project="team/mock-project",
+            title="Link the issue", next_step="Check the link", issue_url=ISSUE_URL,
+        )
+        self.capabilities -= {"link"}
+        row = self.drain()[self.fake_destination]
+        self.assertEqual((row["task_key"], row["detail"]), (task["task_key"], "unsupported_provider_operation"))
+        self.assertEqual(self.fake.calls, [])

@@ -1,41 +1,39 @@
-"""Durable projection of the task outbox to its authorized GitHub Project."""
+"""Durable projection of the task outbox to its authorized tracking destinations."""
 
 import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date
-from pathlib import Path
 from uuid import UUID, uuid4
 
-from pmflow.github_projects import (
+from pmflow.github_projects import STATE_NAMES, BoardConfig
+from pmflow.task_policy import TaskPolicy, TrackingDestination
+from pmflow.task_provider import (
+    CONTRACT_VERSION,
     Board,
-    BoardConfig,
     ConcurrentEdit,
     ConfigurationError,
-    GitHubProjects,
     Item,
     ItemUnavailable,
     MutationUncertain,
+    ProviderConnection,
+    ProviderPlugin,
     ReadError,
+    destination_signature,
+    registered_providers,
 )
-from pmflow.task_policy import TaskPolicy
+from pmflow.task_provider import (
+    FIELDS as _FIELDS,
+)
 from pmflow.task_store import STATES, TaskError, TaskStore
 
-_STATE_NAMES = dict(zip(
-    STATES, ("Pendiente", "En curso", "En revisión", "Bloqueada", "Pausada", "Terminada"), strict=True,
-))
-# Write dependent values and clears before state, and state before publication.
-_FIELDS = (
-    "task_key", "next_step", "blocker", "unblock", "pause_reason", "evidence",
-    "started_on", "progressed_on", "followup_on", "pause_review_on", "closed_on", "state",
-)
 _DATES = ("started_on", "progressed_on", "followup_on", "pause_review_on", "closed_on")
-_INCOMPLETE = "Incompleta"
-_CONFIRMED = "Confirmada"
 _CREATE = ("create_draft", "link_issue")
 _AUDIT_PAGE_SIZE = 20
+_TASK_ORIGIN = "(SELECT context_id FROM task_outbox WHERE task_id=t.id AND revision=1) AS capture_context"
+_STATE_NAMES = STATE_NAMES  # Used by the GitHub portfolio reader.
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS task_deliveries (
@@ -64,55 +62,34 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _board_config(policy: TaskPolicy) -> BoardConfig:
-    try:
-        section = policy.github
-        if not isinstance(section, dict) or set(section) - {
-            "login", "owner", "number", "project_id", "pin_cwd", "field_ids",
-        }:
-            raise ValueError
-        login, owner, project = (section[key] for key in ("login", "owner", "project_id"))
-        if not all(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", value)
-                   for value in (login, owner)) or not isinstance(project, str) or not project.strip():
-            raise ValueError
-        number = section["number"]
-        if type(number) is not int or not 1 <= number <= 2**31 - 1:
-            raise ValueError
-        pin = Path(section["pin_cwd"]).expanduser()
-        if not pin.is_absolute():
-            raise ValueError
-        pin = pin.resolve(strict=True)
-        if not pin.is_dir() or any(pin.is_relative_to(root) for root in policy.excluded_roots):
-            raise ValueError
-        expected_url = f"https://github.com/users/{owner}/projects/{number}"
-        if policy.board_url and policy.board_url.removesuffix("/").casefold() != expected_url.casefold():
-            raise ValueError
-        fields = section.get("field_ids")
-        if fields is not None and (
-            not isinstance(fields, dict)
-            or set(fields) != {*_FIELDS, "publication"}
-            or not all(isinstance(value, str) and value for value in fields.values())
-            or len(set(fields.values())) != len(fields)
-        ):
-            raise ValueError
-        return BoardConfig(login, owner, number, project, pin, fields)
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
-        raise TaskError("github_config", "Configure the pinned GitHub Project in tasks.toml.") from None
-
-
 def _signature(config: BoardConfig, board: Board) -> str:
-    # Include inferred field IDs and options so a changed board cannot reinterpret a pending step.
-    value = [
-        config.login.casefold(), config.owner.casefold(), config.number, config.project_id, str(config.pin_cwd),
-        board.id, board.url,
-        {key: [field.id, field.data_type, dict(field.options)] for key, field in board.fields.items()},
-    ]
-    return hashlib.sha256(_json(value).encode()).hexdigest()
+    return destination_signature(config.signature_identity(), board)
 
 
-def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, BoardConfig]:
+def _provider_signature(route: TrackingDestination, connection: ProviderConnection, board: Board) -> str:
+    encoding = ()
+    if route.seal is not None:
+        encoding = (route.seal, dict(connection.state_names), connection.incomplete, connection.confirmed)
+    return destination_signature(connection.identity, board, encoding)
+
+
+def _route_code(route: TrackingDestination, code: str) -> str:
+    return ("github_" if route.provider == "github-projects" else "provider_") + code
+
+
+def _pinned_route(policy: TaskPolicy, operation: sqlite3.Row) -> TrackingDestination:
+    route = policy.tracking_destination(operation["destination"])
+    origin = operation["capture_context"] or ""
+    marker = re.search(r":route:([0-9a-f]{64})\Z", origin)
+    if route.seal != (marker[1] if marker else None):
+        raise TaskError("queued_context_revoked", "The task's original tracking route changed.")
+    return route
+
+
+def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, TrackingDestination]:
     policy = TaskPolicy.load()
     context = policy.authorize_queued_task(dict(operation))
+    route = _pinned_route(policy, operation)
     try:
         payload = json.loads(operation["payload"])
         if not isinstance(payload, dict):
@@ -125,7 +102,7 @@ def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, BoardConfig]:
             or str(UUID(payload["id"])) != payload["id"]
             or key != operation["task_key"]
             or not re.fullmatch(r"PM-[1-9][0-9]*", key)
-            or payload["state"] not in _STATE_NAMES
+            or payload["state"] not in STATES
             or not payload["title"]
             or (payload["state"] != "done" and not payload["next_step"])
             or (payload["state"] == "blocked" and not (payload["blocker"] and payload["unblock"]))
@@ -143,17 +120,18 @@ def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, BoardConfig]:
         policy.validate_snapshot(payload)
     except (KeyError, TypeError, ValueError):
         raise TaskError("invalid_payload", "Queued task has an invalid projection.") from None
-    return policy, payload, _board_config(policy)
+    return policy, payload, route
 
 
-def _historical_board(op: sqlite3.Row) -> BoardConfig:
+def _historical_route(op: sqlite3.Row) -> tuple[TaskPolicy, TrackingDestination]:
     """Allow comparison of an old confirmation only when its physical origin still matches."""
     policy = TaskPolicy.load()
     previous = op["policy_fingerprint"]
-    if (not previous or previous == policy.fingerprint or not op["origin_cwd"]
+    route = _pinned_route(policy, op)
+    if (not previous or previous == policy.fingerprint_for(route) or not op["origin_cwd"]
             or not re.fullmatch(r"[0-9a-f]{64}", previous)):
         raise TaskError("queued_context_revoked", "Missing or invalid historical policy.")
-    current = policy.context(op["origin_cwd"], category=op["origin_category"])
+    current = policy.context(op["origin_cwd"], category=op["origin_category"], project=op["project"])
     if (
         (op["profile"], op["destination"], op["scope"]) != (current.profile, current.destination, current.scope)
         or op["origin_cwd"] != current.origin.cwd
@@ -161,23 +139,17 @@ def _historical_board(op: sqlite3.Row) -> BoardConfig:
         or op["context_id"] != previous + ":" + current.context_id.partition(":")[2]
     ):
         raise TaskError("queued_context_revoked", "The physical queued task context changed.")
-    return _board_config(policy)
+    return policy, route
 
 
-def _projection(payload: dict) -> dict[str, str]:
-    fields = {name: payload.get(name) for name in _FIELDS if payload.get(name)}
-    fields["state"] = _STATE_NAMES[payload["state"]]
-    fields["publication"] = _CONFIRMED
-    return fields
-
-
-def _field_step(current: dict[str, str], desired: dict[str, str]) -> tuple[str, str | None]:
-    if current.get("publication") != _INCOMPLETE:
-        return "publication", _INCOMPLETE
+def _field_step(current: dict[str, str], desired: dict[str, str], incomplete: str) -> tuple[str, str | None]:
+    # Write dependent values and clears before state, and state before publication.
+    if current.get("publication") != incomplete:
+        return "publication", incomplete
     for key in _FIELDS:
         if current.get(key) != desired.get(key):
             return key, desired.get(key)
-    return "publication", _CONFIRMED
+    return "publication", desired["publication"]
 
 
 def _values(item: Item) -> dict[str, str]:
@@ -205,28 +177,63 @@ def _matches(delivery: sqlite3.Row, item: Item, payload: dict) -> bool:
 
 
 class TaskSync:
-    def __init__(self, store: TaskStore, provider: Callable[[BoardConfig], GitHubProjects] = GitHubProjects) -> None:
+    def __init__(
+        self, store: TaskStore, provider: Callable | None = None, *,
+        providers: Mapping[str, ProviderPlugin] | None = None,
+    ) -> None:
         self.store = store
-        self.provider = provider
+        self.providers = {**registered_providers(provider), **(providers or {})}
+
+    def _connect(self, policy: TaskPolicy, route: TrackingDestination) -> ProviderConnection:
+        plugin = self.providers.get(route.provider)
+        if plugin is None:
+            raise TaskError("unsupported_provider", "The configured tracking provider is unavailable.")
+        if plugin.version != route.version or route.version != CONTRACT_VERSION:
+            raise TaskError("unsupported_provider_version", "The tracking provider contract version is unsupported.")
+        connection = plugin.connect(route, policy.excluded_roots)
+        if (set(connection.state_names) != set(STATES)
+                or len(set(connection.state_names.values())) != len(STATES)
+                or not all(connection.state_names.values())
+                or not connection.incomplete or not connection.confirmed
+                or connection.incomplete == connection.confirmed):
+            raise ConfigurationError("The provider's state or publication encoding is invalid.")
+        return connection
+
+    @staticmethod
+    def _require(connection: ProviderConnection, *capabilities: str) -> None:
+        if not set(capabilities).issubset(connection.capabilities):
+            raise TaskError("unsupported_provider_operation", "The tracking provider cannot perform this operation.")
+
+    def _verify(self, route: TrackingDestination, connection: ProviderConnection) -> Board:
+        self._require(connection, "read")
+        board = connection.transport.verify()
+        if route.target is not None and board.id != route.target:
+            raise ConfigurationError("The verified tracking destination does not match its configured ID.")
+        return board
 
     def _prepare(self) -> None:
         with self.store.transaction(write=True) as db:
             for statement in _SCHEMA:
                 db.execute(statement)
 
-    def check(self) -> dict:
+    def check(self, destination: str | None = None) -> dict:
         """Verify the trusted remote destination without reading or writing tasks."""
-        config = _board_config(TaskPolicy.load())
+        policy = TaskPolicy.load()
+        route = policy.tracking_destination(destination if destination is not None else policy.destination)
         try:
-            board = self.provider(config).verify()
+            connection = self._connect(policy, route)
+            board = self._verify(route, connection)
         except ConfigurationError:
-            raise TaskError("github_configuration", "GitHub Project identity or fields did not match.") from None
+            raise TaskError(_route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
         except ReadError:
-            raise TaskError("github_read_unavailable", "Could not verify the configured GitHub Project.") from None
-        return {
+            raise TaskError(_route_code(route, "read_unavailable"), "Could not verify the tracking destination.") from None
+        result = {
             "project_id": board.id, "url": board.url, "can_update": board.can_update,
             "field_ids": {name: field.id for name, field in board.fields.items()},
         }
+        if route.seal is not None:
+            result.update(provider=route.provider, version=route.version, capabilities=sorted(connection.capabilities))
+        return result
 
     def status(self, task_id: str, revision: int) -> str:
         # Local status remains readable before any synchronization schema is installed.
@@ -253,7 +260,7 @@ class TaskSync:
         with self.store.dispatch_lock(destination):
             with self.store.transaction() as db:
                 op = db.execute(
-                    """SELECT o.*,t.task_key FROM task_outbox o
+                    f"""SELECT o.*,t.task_key,t.project,{_TASK_ORIGIN} FROM task_outbox o
                        JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
                        WHERE o.task_id=? AND o.destination=?""", (task_id, destination),
                 ).fetchone()
@@ -262,17 +269,17 @@ class TaskSync:
                 raise TaskError("no_verified_conflict", "A verified remote item with a recorded conflict is required.")
             if delivery["attempt_id"]:
                 raise TaskError("mutation_uncertain", "An unresolved mutation still requires reconciliation by sync.")
-            policy, payload, config = _authorize(op)
+            policy, payload, route = _authorize(op)
             try:
-                provider = self.provider(config)
-                board = provider.verify()
-                if _signature(config, board) != delivery["board_signature"]:
+                connection = self._connect(policy, route)
+                board = self._verify(route, connection)
+                if _provider_signature(route, connection, board) != delivery["board_signature"]:
                     raise ConfigurationError
-                item = provider.get_item(delivery["item_id"])
+                item = connection.transport.get_item(delivery["item_id"])
             except ConfigurationError:
-                raise TaskError("github_configuration", "GitHub Project identity or fields did not match.") from None
+                raise TaskError(_route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
             except ReadError:
-                raise TaskError("github_read_unavailable", "Could not verify the conflicting remote item.") from None
+                raise TaskError(_route_code(route, "read_unavailable"), "Could not verify the conflicting remote item.") from None
             if not _matches(delivery, item, payload):
                 raise TaskError("remote_identity_changed", "The original project item must be restored first.")
             observed = _values(item)
@@ -284,12 +291,12 @@ class TaskSync:
                 return {
                     "task_key": op["task_key"], "status": "conflict", "review_token": token,
                     "confirmed": json.loads(delivery["confirmed"]) if delivery["confirmed"] else None,
-                    "observed": observed, "local": _projection(payload),
+                    "observed": observed, "local": connection.project(payload),
                 }
             if token != keep_local:
                 raise TaskError("stale_conflict_review", "The reviewed projection changed. Inspect the conflict again.")
-            fresh, _, current_config = _authorize(op)
-            if fresh.fingerprint != policy.fingerprint or current_config != config:
+            _, _, current_route = _authorize(op)
+            if current_route != route:
                 raise TaskError("queued_context_revoked", "Queued policy changed during conflict review.")
             with self.store.transaction(write=True) as db:
                 if not self._current(db, op):
@@ -303,9 +310,23 @@ class TaskSync:
 
     def queue(self, profile: str, destination: str) -> list[dict]:
         self._prepare()
+        where = "o.profile=?"
+        params = [destination, profile]
+        try:
+            policy = TaskPolicy.load()
+        except TaskError:
+            policy = None
+        if policy and policy.tracking_destinations:
+            where += " AND (o.destination=?"
+            params.append(destination)
+            if destination == policy.destination:
+                others = tuple(policy.tracking_destinations)
+                where += f" OR o.destination NOT IN ({','.join('?' for _ in others)})"
+                params.extend(others)
+            where += ")"
         with self.store.transaction() as db:
             return [dict(row) for row in db.execute(
-                """SELECT o.id,t.task_key,o.revision,o.destination,
+                f"""SELECT o.id,t.task_key,o.revision,o.destination,
                           CASE WHEN o.status='synced' THEN o.status
                                WHEN o.revision!=t.revision THEN 'superseded'
                                WHEN o.destination!=? THEN 'destination_changed'
@@ -319,10 +340,22 @@ class TaskSync:
                    FROM task_outbox o JOIN tasks t ON t.id=o.task_id
                    LEFT JOIN task_deliveries d ON d.task_id=t.id
                    LEFT JOIN task_delivery_attempts a ON a.id=d.attempt_id AND t.revision=o.revision
-                   WHERE o.profile=? ORDER BY o.rowid""", (destination, profile),
+                   WHERE {where} ORDER BY o.rowid""", params,
             )]
 
-    def sync(self, profile: str, destination: str, *, automatic: bool = False) -> dict:
+    def sync(self, profile: str, destination: str | None = None, *, automatic: bool = False) -> dict:
+        if destination is None:
+            policy = TaskPolicy.load()
+            destinations = dict.fromkeys((policy.destination, *(policy.tracking_destinations or {})))
+            if len(destinations) == 1:
+                return self.sync(profile, policy.destination, automatic=automatic)
+            results = {}
+            for key in destinations:
+                try:
+                    results[key] = self.sync(profile, key, automatic=automatic)
+                except TaskError as error:
+                    results[key] = {"error": error.code}
+            return {"destinations": results}
         self._prepare()
         with self.store.transaction() as db:
             task_ids = [row[0] for row in db.execute(
@@ -348,7 +381,8 @@ class TaskSync:
         self._prepare()
         with self.store.transaction() as db:
             rows = db.execute(
-                """SELECT o.*,t.task_key,t.issue_url,o.rowid AS audit_cursor FROM task_outbox o
+                f"""SELECT o.*,t.task_key,t.project,t.issue_url,o.rowid AS audit_cursor,{_TASK_ORIGIN}
+                   FROM task_outbox o
                    JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
                        AND t.destination=o.destination AND t.profile=o.profile
                    WHERE o.destination=? AND o.profile=? AND o.status='synced' AND o.rowid>?
@@ -372,25 +406,25 @@ class TaskSync:
                 ).fetchone()
             if not delivery or not delivery["item_id"] or not delivery["content_id"] or not delivery["confirmed"]:
                 return {**result, "status": "unavailable", "detail": "projection_missing"}
-            if delivery["destination"] != op["destination"]:
-                return {**result, "status": "unavailable", "detail": "github_destination_changed"}
             observed = None
             read_only = False
             try:
                 try:
-                    _, payload, config = _authorize(op)
+                    policy, payload, route = _authorize(op)
                 except TaskError as error:
                     if error.code != "queued_context_revoked":
                         raise
-                    config = _historical_board(op)
-                    # Never reuse the old outbound payload. Only the confirmed item ID goes to GitHub.
+                    policy, route = _historical_route(op)
+                    # Use only the confirmed item ID and the local identity for comparison.
                     payload = {"issue_url": op["issue_url"]}
                     read_only = True
                     result.update(read_only=True, warning=error.code)
-                provider = self.provider(config)
-                if _signature(config, provider.verify()) != delivery["board_signature"]:
-                    return {**result, "status": "unavailable", "detail": "github_destination_changed"}
-                item = provider.get_item(delivery["item_id"])
+                connection = self._connect(policy, route)
+                if (delivery["destination"] != route.id
+                        or _provider_signature(route, connection, self._verify(route, connection))
+                        != delivery["board_signature"]):
+                    return {**result, "status": "unavailable", "detail": _route_code(route, "destination_changed")}
+                item = connection.transport.get_item(delivery["item_id"])
                 if not _matches(delivery, item, payload):
                     detail = "remote_archived" if item.archived else "remote_identity_changed"
                 else:
@@ -399,20 +433,20 @@ class TaskSync:
             except TaskError as error:
                 return {**result, "status": "unavailable", "detail": error.code}
             except ConfigurationError:
-                return {**result, "status": "unavailable", "detail": "github_configuration"}
+                return {**result, "status": "unavailable", "detail": _route_code(route, "configuration")}
             except ItemUnavailable:
                 detail = "remote_item_unavailable"
             except ReadError:
-                return {**result, "status": "unavailable", "detail": "github_read_unavailable"}
+                return {**result, "status": "unavailable", "detail": _route_code(route, "read_unavailable")}
 
             record = detail is not None and not read_only
             if record:
                 try:
-                    _, _, current_config = _authorize(op)
+                    _, _, current_route = _authorize(op)
                 except TaskError as error:
                     return {**result, "status": "unavailable", "detail": error.code}
-                if current_config != config:
-                    return {**result, "status": "unavailable", "detail": "github_destination_changed"}
+                if current_route != route:
+                    return {**result, "status": "unavailable", "detail": _route_code(route, "destination_changed")}
             with self.store.transaction(write=record) as db:
                 if not self._current(db, op, synchronized=True):
                     return {**result, "status": "superseded"}
@@ -426,18 +460,27 @@ class TaskSync:
 
     def _summary(self, profile: str, destination: str) -> dict:
         return {
-            "sync_mode": self.store.modes(destination)["sync_mode"],
+            "sync_mode": self._mode(destination),
             "operations": self.queue(profile, destination),
         }
 
+    def _mode(self, destination: str) -> str:
+        try:
+            policy = TaskPolicy.load()
+        except TaskError:
+            return self.store.modes(destination)["sync_mode"]
+        if destination in (policy.tracking_destinations or {}):
+            destination = policy.destination
+        return self.store.modes(destination)["sync_mode"]
+
     def _step(self, task_id: str, profile: str, destination: str, automatic: bool) -> str:
         with self.store.dispatch_lock(destination):
-            mode = self.store.modes(destination)["sync_mode"]
+            mode = self._mode(destination)
             if mode not in (("auto",) if automatic else ("manual", "auto")):
                 return "paused"
             with self.store.transaction() as db:
                 op = db.execute(
-                    """SELECT o.*, t.task_key FROM task_outbox o
+                    f"""SELECT o.*, t.task_key,t.project,{_TASK_ORIGIN} FROM task_outbox o
                        JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
                        WHERE o.task_id=? AND o.profile=? AND o.destination=? AND o.status!='synced'""",
                     (task_id, profile, destination),
@@ -449,27 +492,38 @@ class TaskSync:
             if op is None:
                 return "done"
             try:
-                _, payload, config = _authorize(op)
+                policy, payload, route = _authorize(op)
                 if delivery and delivery["conflict"]:
                     return self._record(op, "conflict", delivery["conflict"])
-                provider = self.provider(config)
-                board = provider.verify()
+                pinned_signature = delivery["board_signature"] if delivery else None
+                if route.seal is None and pinned_signature is None:
+                    # Legacy captures only pin the full policy until the board has been verified.
+                    captured_policy = (op["capture_context"] or "").partition(":")[0]
+                    if captured_policy != op["policy_fingerprint"]:
+                        return self._record(op, "blocked", "queued_context_revoked")
+                connection = self._connect(policy, route)
+                board = self._verify(route, connection)
                 if not board.can_update:
-                    raise ConfigurationError("Project cannot be updated")
-                signature = _signature(config, board)
-                if delivery and delivery["board_signature"] not in (None, signature):
-                    return self._record(op, "blocked", "github_destination_changed")
+                    raise ConfigurationError("Tracking destination cannot be updated")
+                signature = _provider_signature(route, connection, board)
+                if delivery and (delivery["destination"] != route.id
+                                 or pinned_signature not in (None, signature)):
+                    return self._record(op, "blocked", _route_code(route, "destination_changed"))
                 if attempt:
-                    return self._recover(op, payload, delivery, attempt, provider)
+                    if attempt["step"] in _CREATE:
+                        self._require(connection, "search")
+                    return self._recover(op, payload, delivery, attempt, connection.transport)
+                self._require(connection, "update")
                 if delivery and delivery["item_id"]:
-                    return self._project(op, payload, delivery, provider, config)
-                return self._create(op, payload, provider, config, signature)
+                    return self._project(op, payload, delivery, connection, route)
+                self._require(connection, "search", "link" if payload["issue_url"] else "create")
+                return self._create(op, payload, connection, route, signature)
             except TaskError as error:
                 return self._record(op, "blocked", error.code)
             except ConfigurationError:
-                return self._record(op, "blocked", "github_configuration")
+                return self._record(op, "blocked", _route_code(route, "configuration"))
             except ReadError:
-                return self._record(op, "review" if attempt else "pending", "github_read_unavailable")
+                return self._record(op, "review" if attempt else "pending", _route_code(route, "read_unavailable"))
 
     @staticmethod
     def _current(db: sqlite3.Connection, op: sqlite3.Row, *, synchronized: bool = False) -> bool:
@@ -530,12 +584,14 @@ class TaskSync:
             )
             return db.execute("SELECT * FROM task_delivery_attempts WHERE id=?", (attempt_id,)).fetchone()
 
-    def _before_send(self, op: sqlite3.Row, config: BoardConfig, attempt: sqlite3.Row) -> Callable[[], None]:
+    def _before_send(
+        self, op: sqlite3.Row, route: TrackingDestination, connection: ProviderConnection, attempt: sqlite3.Row,
+    ) -> Callable[[], None]:
         def recheck() -> None:
             # The adapter can perform more network reads after the intent is persisted.
             # Recheck authorization and the current revision at the end of those reads.
-            _, _, current_config = _authorize(op)
-            if current_config != config:
+            policy, _, current_route = _authorize(op)
+            if current_route != route or self._connect(policy, current_route).identity != connection.identity:
                 raise TaskError("queued_context_revoked", "Queued policy changed during synchronization.")
             with self.store.transaction() as db:
                 active = db.execute(
@@ -606,7 +662,8 @@ class TaskSync:
             (op["destination"], op["task_id"], item.id, item.content_id),
         ).fetchone() is None
 
-    def _create(self, op, payload, provider, config, signature) -> str:
+    def _create(self, op, payload, connection, route, signature) -> str:
+        provider = connection.transport
         issue_url = payload["issue_url"]
         step = "link_issue" if issue_url else "create_draft"
         anchor = provider.resolve_issue(issue_url) if issue_url else f"PM Flow task UUID: {payload['id']}"
@@ -622,7 +679,7 @@ class TaskSync:
         attempt = self._intent(op, signature, step, {}, {}, anchor)
         if attempt is None:
             return "continue"
-        before_send = self._before_send(op, config, attempt)
+        before_send = self._before_send(op, route, connection, attempt)
         try:
             if issue_url:
                 result = provider.add_issue(anchor, expected_url=issue_url, before_send=before_send)
@@ -637,9 +694,9 @@ class TaskSync:
         except MutationUncertain:
             return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
         except ConfigurationError:
-            return self._settle(op, attempt, "not_sent", detail="github_configuration", blocked=True)
+            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "configuration"), blocked=True)
         except ReadError:
-            return self._settle(op, attempt, "not_sent", detail="github_write_unavailable")
+            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "write_unavailable"))
         try:
             item = provider.get_item(result.id)
         except (ConfigurationError, ReadError):
@@ -689,17 +746,18 @@ class TaskSync:
             return self._settle(op, attempt, "uncertain", item=item, detail="update_outcome_unknown")
         return self._settle(op, attempt, "conflict", item=item, detail="remote_fields_changed")
 
-    def _project(self, op, payload, delivery, provider, config) -> str:
+    def _project(self, op, payload, delivery, connection, route) -> str:
+        provider = connection.transport
         item = provider.get_item(delivery["item_id"])
         current = _values(item)
         if not _matches(delivery, item, payload):
             return self._record(op, "conflict", "remote_identity_changed", current)
         if current != json.loads(delivery["verified"]):
             return self._record(op, "conflict", "remote_fields_changed", current)
-        desired = _projection(payload)
+        desired = connection.project(payload)
         if current == desired:
             return self._finish(op, current)
-        step, value = _field_step(current, desired)
+        step, value = _field_step(current, desired, connection.incomplete)
         expected = current.copy()
         if value is None:
             expected.pop(step, None)
@@ -709,7 +767,9 @@ class TaskSync:
         if attempt is None:
             return "continue"
         try:
-            updated = provider.set_field(item.id, step, value, expected=item, before_send=self._before_send(op, config, attempt))
+            updated = provider.set_field(
+                item.id, step, value, expected=item, before_send=self._before_send(op, route, connection, attempt),
+            )
         except _Superseded:
             return self._settle(op, attempt, "not_sent", detail="superseded_before_dispatch")
         except TaskError as error:
@@ -719,9 +779,9 @@ class TaskSync:
         except MutationUncertain:
             return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
         except ConfigurationError:
-            return self._settle(op, attempt, "not_sent", detail="github_configuration", blocked=True)
+            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "configuration"), blocked=True)
         except ReadError:
-            return self._settle(op, attempt, "not_sent", detail="github_write_unavailable")
+            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "write_unavailable"))
         if not _matches(delivery, updated, payload) or _values(updated) != expected:
             return self._settle(op, attempt, "conflict", item=updated, detail="remote_fields_changed")
         return self._settle(op, attempt, "confirmed", item=updated)
