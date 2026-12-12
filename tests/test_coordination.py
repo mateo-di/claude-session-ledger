@@ -1,5 +1,4 @@
 import argparse
-import dataclasses
 import json
 import os
 import subprocess
@@ -42,7 +41,7 @@ class RoutedPolicy:
 
     def context(self, cwd, *, category=None, targets=(), project=None):
         context = self._policy.context(cwd, category=category, targets=targets)
-        return dataclasses.replace(context, destination=self.destination_for(project or category))
+        return context._replace(destination=self.destination_for(project or category))
 
 
 class LegacyPolicy:
