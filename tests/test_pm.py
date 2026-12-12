@@ -422,6 +422,22 @@ class TestMigrateUnderLock(unittest.TestCase):
         self.assertEqual(4, migrated["current_session"]["commits"])
         self.assertEqual(5, migrated["current_session"]["extra"])
 
+    def test_collisions_preserve_distinct_nested_json_types(self):
+        migrated = self.migrate({
+            "custom": {"metadata": {"actual": False}, "copy": {"a": 1, "b": 2}},
+            "metadata": {"actual": 0}, "copy": {"b": 2, "a": 1},
+            "links": {"ticket": [True], "pr": False}, "related": {"ticket": [1]}, "pr": 0,
+        })
+        custom = migrated["custom"]
+        self.assertIs(custom["metadata"]["actual"], False)
+        self.assertIs(type(custom["legacy_metadata"]["actual"]), int)
+        self.assertEqual(0, custom["legacy_metadata"]["actual"])
+        self.assertNotIn("legacy_copy", custom)
+        self.assertIs(migrated["links"]["ticket"][0], True)
+        self.assertIs(type(custom["related"]["ticket"][0]), int)
+        self.assertIs(custom["legacy_pr"], False)
+        self.assertIs(type(custom["pr"]), int)
+
     def test_inactive_session_is_retained_and_future_version_is_untouched(self):
         session = {"active": False, "focus": "finished"}
         migrated = self.migrate({"version": "2.0", "session": session})

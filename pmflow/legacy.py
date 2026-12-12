@@ -393,10 +393,14 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
 
     custom = old.get("custom", {}).copy()
 
+    def same_json(left, right):
+        # Python equality conflates booleans and numbers, even inside containers.
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
     def preserve(key, value):
-        while key in custom and custom[key] != value:
+        while key in custom and not same_json(custom[key], value):
             key = "legacy_" + key
-        custom[key] = value
+        custom.setdefault(key, value)
 
     # Build v3.0 structure
     new: dict = {
@@ -453,7 +457,7 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
 
     # ── health ──
     new["health"] = {"status": "active", "blockers": [], **old_health}
-    if old_health.get("last_activity") == new["stats"]["last_activity"]:
+    if same_json(old_health.get("last_activity"), new["stats"]["last_activity"]):
         new["health"].pop("last_activity", None)
 
     # ── links ──
@@ -474,13 +478,13 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
         if key not in V3_KNOWN_KEYS and key not in ("session", "related", "metadata"):
             preserve(key, value)
 
-    if old_links.get("pr") is not None and old_links["pr"] != new["links"]["pr"]:
+    if old_links.get("pr") is not None and not same_json(old_links["pr"], new["links"]["pr"]):
         preserve("pr", old_links["pr"])
 
     if "path" in old_related:
         preserve("related_path", old_related["path"])
     mapped = {"repo": "repository", "branch": "branch", "ticket": "ticket"}
-    if any(key != "path" and (key not in mapped or value != new["links"][mapped[key]])
+    if any(key != "path" and (key not in mapped or not same_json(value, new["links"][mapped[key]]))
            for key, value in old_related.items()):
         preserve("related", old_related)
 
@@ -499,7 +503,7 @@ def _migrate_data(old: dict, project_path: Path, dry_run: bool) -> tuple[dict | 
         changes.append("session → current_session")
     if "related" in old:
         changes.append("related → links")
-    if custom and custom != old.get("custom", {}):
+    if custom and not same_json(custom, old.get("custom", {})):
         custom_keys = [k for k in custom if k not in old.get("custom", {})]
         if custom_keys:
             changes.append(f"moved to custom: {', '.join(custom_keys)}")
