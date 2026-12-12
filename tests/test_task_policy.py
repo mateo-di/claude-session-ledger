@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -62,6 +63,36 @@ class TaskPolicyTest(unittest.TestCase):
         self.assertEqual(first.scope, second.scope)
         self.assertNotEqual(first.context_id, second.context_id)
         self.assertEqual(second.repo_root, lane)
+
+    def test_native_hook_client_registry_does_not_load_remote_or_project_resolution(self):
+        modules = subprocess.run(
+            [sys.executable, "-I", "-c",
+             ("import json,sys; sys.path.insert(0,sys.argv[1]); from pmflow.task_cli import HOOK_CLIENTS; "
+              "print(json.dumps(list(sys.modules)))"), str(PM.parents[1])],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        self.assertFalse({"pmflow.github_projects", "pmflow.task_sync", "pmflow.resolve"}
+                         & set(json.loads(modules.stdout)))
+
+    def test_one_worktree_lookup_for_plain_directories_without_reusing_prior_decisions(self):
+        paths = ("src/lib/a", "docs/b", "tests/c")
+        for target in paths:
+            (self.repo / target).parent.mkdir(parents=True)
+        with patch("pmflow.task_policy._git", wraps=_git) as git:
+            self.policy.context(self.repo, targets=paths)
+            self.assertEqual(sum(call.args[1] == "rev-parse" for call in git.call_args_list), 1)
+        self.git(self.repo / "src", "init", "-q")
+        with self.assertRaises(TaskError):
+            self.policy.context(self.repo, targets=paths)
+        self.git(self.repo, "config", "url.https://github.com/elsewhere/.insteadOf", "https://github.com/example/")
+        with self.assertRaisesRegex(TaskError, "remote"):
+            self.policy.context(self.repo, targets=("docs/b",))
+
+    def test_target_inside_git_metadata_or_nested_bare_repo_cannot_inherit_launch(self):
+        self.git(self.repo, "init", "--bare", "-q", "bare")
+        for path in (".git/objects/filename", "bare/refs/filename"):
+            with self.subTest(target=path), self.assertRaises(TaskError):
+                self.policy.context(self.repo, targets=(path,))
 
     def test_nonrepo_requires_category_and_known_roots(self):
         with self.assertRaisesRegex(TaskError, "explicit personal category"):

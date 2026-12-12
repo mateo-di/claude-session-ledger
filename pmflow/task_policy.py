@@ -103,6 +103,24 @@ def _worktree(path: Path) -> tuple[Path, Path] | None:
     raise TaskError("unknown_context", "Could not verify Git worktree.")
 
 
+def _plain_descendant(directory: Path, top: Path) -> bool:
+    """Reuse Git discovery only along an unbroken path to this invocation's verified root."""
+    if not directory.is_relative_to(top):
+        return False
+    device = top.stat().st_dev
+    while directory != top:
+        if directory.name == ".git" or directory.stat().st_dev != device:
+            return False
+        for marker in (".git", "HEAD"):
+            try:
+                (directory / marker).lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        directory = directory.parent
+    return True
+
+
 def _directory_identity(path: Path) -> str:
     info = path.stat()
     return f"{info.st_dev}:{info.st_ino}"
@@ -212,15 +230,17 @@ class TaskPolicy:
             physical = [launch, *((launch / target).resolve(strict=False) for target in targets)]
             if any(path.is_relative_to(root) for path in physical for root in self.excluded_roots):
                 raise TaskError("excluded_context", "An effective path is excluded by the policy.")
-            origins = {}
-            for path in physical:
+            worktree = _worktree(launch)
+            origins = {launch}
+            for path in physical[1:]:
                 directory = next(parent for parent in (path, *path.parents) if parent.is_dir())
-                if directory not in origins:
-                    origins[directory] = _worktree(directory)
-            locations = set(origins.values())
-            if len(locations) != 1:
-                raise TaskError("excluded_context", "The launch and target paths have different contexts.")
-            worktree = locations.pop()
+                if directory in origins:
+                    continue
+                origins.add(directory)
+                if worktree and _plain_descendant(directory, worktree[0]):
+                    continue
+                if _worktree(directory) != worktree:
+                    raise TaskError("excluded_context", "The launch and target paths have different contexts.")
             if worktree:
                 if category:
                     raise TaskError("category_in_repo", "Use the repository context for tasks in a worktree.")

@@ -10,10 +10,9 @@ import stat
 import sys
 from pathlib import Path
 
-from pmflow import paths, resolve
+from pmflow import paths
 from pmflow.task_policy import IDENTIFIER, TEXT_FIELDS, TaskContext, TaskPolicy
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
-from pmflow.task_sync import TaskSync
 
 HOOK_CLIENTS = (
     "codex", "claude", "opencode", "agy", "gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok",
@@ -118,6 +117,8 @@ def _project(explicit: str | None, context: TaskContext, policy: TaskPolicy) -> 
     if explicit:
         project = (root / explicit).expanduser().resolve()
     else:
+        from pmflow import resolve
+
         result = resolve.resolve(str(context.cwd))
         project = result.project_dir.resolve() if result.project_dir else None
     if (project is None or not project.is_relative_to(root) or project == root
@@ -133,6 +134,8 @@ def _public(task: dict) -> dict:
 
 
 def _run(args: argparse.Namespace) -> dict:
+    from pmflow.task_sync import TaskSync
+
     store = TaskStore()
     command: str = args.task_command
     if command == "diagnose":
