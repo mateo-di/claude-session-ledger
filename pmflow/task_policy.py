@@ -6,7 +6,6 @@ import os
 import re
 import stat
 import subprocess
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,12 +17,16 @@ import tomllib
 from pmflow.gitutil import read_common_dir, remote_key
 from pmflow.task_store import QueueOrigin, TaskError
 
+HOOK_CLIENTS = (
+    "codex", "claude", "opencode", "agy", "gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok",
+)
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 REPO_KEY = re.compile(r"github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 ISSUE_PATH = re.compile(r"/issues/[1-9][0-9]*")
-URL = re.compile(r"(?i)[a-z][a-z0-9+.-]*://[^\s<>`\[\]()\"']+")
-ABSOLUTE_PATH = re.compile(r"(?<![\w/])(?:~?/+[\w.-]|[A-Za-z]:[\\/]|\\\\[^\s\\])")
-CREDENTIAL = re.compile(
+# Let re compile and cache outbound checks only when a task field needs validation.
+URL = r"(?i)[a-z][a-z0-9+.-]*://[^\s<>`\[\]()\"']+"
+ABSOLUTE_PATH = r"(?<![\w/])(?:~?/+[\w.-]|[A-Za-z]:[\\/]|\\\\[^\s\\])"
+CREDENTIAL = (
     r"(?i)\b(?:gh[pousr]_[a-z0-9]{10,}|github_pat_[a-z0-9_]{10,}|"
     r"AKIA[A-Z0-9]{16}|bearer\s+[a-z0-9_.+/=-]{8,}|"
     r"(?:password|api[_ -]?key|token|secret)[\"']?\s*[:=]\s*[\"']?[^\s\"']{6,})"
@@ -408,11 +411,13 @@ class TaskPolicy:
         raise TaskError("unsafe_link", "Use an issue URL from the authorized repository.")
 
     def text(self, field: str, value: str) -> str:
+        import unicodedata
+
         value = value.strip()
         max_size = 160 if field == "title" else 1024
         if (not value or len(value) > max_size
                 or any(unicodedata.category(char).startswith("C") and char not in "\n\t" for char in value)
-                or CREDENTIAL.search(value)):
+                or re.search(CREDENTIAL, value)):
             raise TaskError("unsafe_content", f"Invalid or sensitive content for field {field}.")
 
         def replace_link(match: re.Match[str]) -> str:
@@ -428,7 +433,7 @@ class TaskPolicy:
                 pass
             raise TaskError("unsafe_link", "A task contains a URL outside the explicit allowlist.")
 
-        if ABSOLUTE_PATH.search(URL.sub(replace_link, value)):
+        if re.search(ABSOLUTE_PATH, re.sub(URL, replace_link, value)):
             raise TaskError("unsafe_content", f"Local paths are excluded from field {field}.")
         return value
 

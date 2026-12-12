@@ -1,5 +1,7 @@
 """Durable task state and execution bindings, with a revisioned outbound queue."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
@@ -7,13 +9,11 @@ import os
 import sqlite3
 import stat
 import time
-import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from uuid import uuid4
 
 from pmflow.paths import data_dir
 
@@ -90,7 +90,15 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
+def _new_id() -> str:
+    from uuid import uuid4
+
+    return str(uuid4())
+
+
 def _title_key(title: str) -> str:
+    import unicodedata
+
     return " ".join(unicodedata.normalize("NFKC", title).casefold().split())
 
 
@@ -379,7 +387,7 @@ class TaskStore:
             """INSERT INTO task_outbox(id,task_id,revision,destination,payload,profile,scope,context_id,
                    origin_cwd,origin_category,origin_identity,policy_fingerprint)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (str(uuid4()), task["id"], task["revision"], task["destination"], _json(snapshot),
+            (_new_id(), task["id"], task["revision"], task["destination"], _json(snapshot),
              task["profile"], task["scope"], context_id, origin.cwd if origin else None,
              origin.category if origin else None, origin.directory_identity if origin else None,
              origin.policy_fingerprint if origin else None),
@@ -451,7 +459,7 @@ class TaskStore:
         today = self.now()
         started = today.isoformat() if state == "in_progress" else None
         task = {
-            "id": str(uuid4()), "task_key": f"PM-{number}", "profile": profile,
+            "id": _new_id(), "task_key": f"PM-{number}", "profile": profile,
             "destination": destination, "scope": scope, "project": project, "title": title,
             "title_key": title_key, "issue_url": issue_url, "revision": 1, "state": state,
             "next_step": next_step, "blocker": None, "unblock": None, "pause_reason": None,

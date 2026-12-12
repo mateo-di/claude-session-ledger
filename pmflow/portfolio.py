@@ -81,6 +81,8 @@ _PULL = """
     }
 """
 _PULL_URL = re.compile(r"https://github\.com/([a-zA-Z0-9-]+)/([a-zA-Z0-9_.-]+)/pull/([1-9][0-9]{0,9})")
+# Do not inherit any repository links or URL exceptions from the pilot.
+_TEXT_POLICY = TaskPolicy("portfolio", (), (), frozenset(), {}, (), None, "")
 
 
 def _destinations():
@@ -130,6 +132,8 @@ class PortfolioBoard(GitHubProjects):
             project = self._verify_page(self._call(query, {
                 "owner": self._config.login, "number": self._config.number, "after": after,
             }))
+            if for_update and not project["viewerCanUpdate"]:
+                raise ConfigurationError("Project update permission was revoked")
             page, after = _connection(project.get("items"))
             for row in page:
                 item = self._parse_item(row, board)
@@ -158,10 +162,7 @@ class PortfolioBoard(GitHubProjects):
                 if not item.archived and values.get("state") == "En revisión" and values.get("evidence"):
                     record["pull_state"] = self._pull_state(values["evidence"])
             if after is None:
-                result = {"number": self._config.number, "items": items}
-                if for_update:
-                    result["signature"] = _signature(self._config, board)
-                return result
+                return {"number": self._config.number, "items": items, "signature": _signature(self._config, board)}
             _check_cursor(after, seen)
 
 
@@ -332,9 +333,7 @@ def _exclude_legacy(path, item):
 def _change(row, field, value):
     values = row["values"]
     if field == "next_step":
-        # Do not inherit any repository links or URL exceptions from the pilot.
-        policy = TaskPolicy("portfolio", (), (), frozenset(), {}, (), None, "")
-        value = policy.text(field, value)
+        value = _TEXT_POLICY.text(field, value)
     elif field == "state" and value in _STATE_NAMES:
         value = _STATE_NAMES[value]
     else:
@@ -368,7 +367,75 @@ def _recover(source, intent, review, key):
     return {"ok": True, "board": config.number, "key": key, "item_id": item_id, "status": "recovered"}
 
 
+def _check_issue(items, item_id, row, key):
+    if items.get(item_id) != row:
+        raise TaskError("changed_card", "Check the issue identity, state and managed fields.")
+    for other_id, other in items.items():
+        if other_id == item_id:
+            continue
+        binding = other.get("binding", {})
+        if (key in (other["values"].get("task_key"), binding.get("key"),
+                    other.get("reference_values", {}).get("task_key"))
+                or row["content_id"] in (other["content_id"], binding.get("content_id"))
+                or other.get("issue", "").casefold() == row["issue"].casefold()):
+            raise TaskError("ambiguous_card", "Resolve duplicate issue or key references before adoption.")
+
+
+def _link_step(saved, link, intent, recover):
+    item_id = link["item_id"]
+    current = saved["items"].get(item_id)
+    if not current or "signature" not in saved:
+        raise TaskError("missing_snapshot", "Scan the existing issue card first.")
+    fields = list(link["fields"].items())
+    key = link["fields"]["task_key"]
+    plan = {**link, "signature": saved["signature"], "content_id": current["content_id"],
+            "state_reason": current.get("state_reason")}
+    count = intent.get("verified_steps", 0)
+    if (count or recover) and intent.get("link") != plan:
+        raise TaskError("link_pending", "Finish the existing issue link before starting another.")
+    if recover and intent.get("status") != "uncertain":
+        raise TaskError("missing_attempt", "No uncertain link matches this destination.")
+    if type(count) is not int or not 0 <= count < len(fields):
+        raise TaskError("invalid_review", "Invalid link progress.")
+
+    # A scan between sends can only have observed a prefix verified by this journal.
+    prefixes = [dict(fields[:n]) for n in range(count + 1 + int(recover))]
+    row = {"content_id": plan["content_id"], "issue": link["issue"], "issue_state": "OPEN",
+           "state_reason": plan["state_reason"], "values": prefixes[-1]}
+    snapshot = {**row, "values": current["values"]}
+    if current["values"] not in prefixes:
+        raise TaskError("changed_card", "Only a blank issue or verified progress can be linked.")
+    reference = current.get("reference_values")
+    if reference in prefixes[:prefixes.index(current["values"])]:
+        snapshot["reference_values"] = reference
+    if recover and current["values"] == dict(fields):
+        snapshot["binding"] = {"key": key, "content_id": row["content_id"]}
+    _check_issue(saved["items"], item_id, snapshot, key)
+    field, value = fields[count]
+    return row, field, value, {"link": plan, "verified_steps": count}
+
+
+def link_issue(number, key, item_id, issue_url, status, next_step, *, apply=None, recover=False):
+    if status not in ("pending", "in_progress") or not item_id.strip():
+        raise TaskError("invalid_change", "Specify the existing issue item and an active state.")
+    fields = {"task_key": _TEXT_POLICY.text("task_key", key), "state": _STATE_NAMES[status],
+              "next_step": _TEXT_POLICY.text("next_step", next_step), "publication": "Confirmada"}
+    link = {"item_id": item_id, "issue": issue_url, "fields": fields}
+    return _write(number, key, None, None, apply, recover, link)
+
+
 def update(number, key, field, value, *, apply=None, recover=False):
+    return _write(number, key, field, value, apply, recover, None)
+
+
+def _save_attempt(path, attempt):
+    if "link" in attempt and (attempt.get("verified_steps") or attempt["status"] == "uncertain"):
+        # Older clients block previews on uncertain and cannot recover a null key.
+        attempt = {**attempt, "status": "uncertain", "link_status": attempt["status"], "key": None}
+    state.write_json(path, attempt)
+
+
+def _write(number, key, field, value, apply, recover, link):
     if not IDENTIFIER.fullmatch(key) or re.fullmatch(r"PM-[0-9]+", key, re.IGNORECASE):
         raise TaskError("invalid_key", "Use a non-pilot portfolio key.")
     sources = _destinations()
@@ -387,35 +454,79 @@ def update(number, key, field, value, *, apply=None, recover=False):
             intent = {}
         else:
             intent = state.read_json(review)
-        if recover:
-            if apply is not None:
-                raise TaskError("invalid_review", "Recovery cannot send a change.")
-            return _recover(source, intent, review, key)
-        if intent.get("status") == "uncertain":
+            if "link_status" in intent:
+                intent["status"] = intent.pop("link_status")
+                intent["key"] = intent["link"]["fields"]["task_key"]
+        if recover and apply is not None:
+            raise TaskError("invalid_review", "Recovery cannot send a change.")
+        if intent.get("status") == "uncertain" and (not recover or bool(link) != ("link" in intent)):
             raise MutationUncertain("Verify the last attempt before another send")
+        if not link and intent.get("verified_steps"):
+            raise TaskError("link_pending", "Finish the existing issue link before editing another card.")
+        if recover and not link:
+            return _recover(source, intent, review, key)
         if apply is not None and (intent.get("status") != "preview" or intent.get("token") != apply):
             raise TaskError("invalid_review", "Preview the update before applying it.")
         saved = snapshot["boards"].get(config.project_id)
         if not saved or saved["number"] != number:
             raise TaskError("missing_snapshot", "Run a portfolio scan first.")
-        item_id, row = _unique(saved["items"], key)
-        if row.get("binding") != {"key": key, "content_id": row["content_id"]}:
-            raise TaskError("unbound_card", "Review this card's original binding.")
-        value = _change(row, field, value)
+        progress = {}
+        if link:
+            if _issue_parts(link["issue"])[0] != config.login.casefold():
+                raise ConfigurationError("Only the pinned owner's issues can be linked")
+            item_id = link["item_id"]
+            row, field, value, progress = _link_step(saved, link, intent, recover)
+        else:
+            item_id, row = _unique(saved["items"], key)
+            if row.get("binding") != {"key": key, "content_id": row["content_id"]}:
+                raise TaskError("unbound_card", "Review this card's original binding.")
+            value = _change(row, field, value)
         item = Item(item_id, row["content_id"], "Issue" if row.get("issue") else "DraftIssue",
                     row.get("issue"), False, row["values"])
         _exclude_legacy(store.path, item)
         fresh = source.scan(for_update=True)
-        match, observed = _unique(fresh["items"], key)
-        if match != item_id or {**observed, "binding": row["binding"]} != row:
-            raise TaskError("changed_card", "Refresh the portfolio before reviewing the change.")
+
+        def check(board):
+            if link:
+                if board["signature"] != saved["signature"]:
+                    raise ConfigurationError("Project configuration changed since the scan")
+                _check_issue(board["items"], item_id, row, key)
+            else:
+                match, observed = _unique(board["items"], key)
+                if match != item_id or {**observed, "binding": row["binding"]} != row:
+                    raise TaskError("changed_card", "Refresh the portfolio before reviewing the change.")
+
         summary = {"owner": config.login, "board": number, "project_id": config.project_id, "key": key,
-                   "item_id": item_id, "field": field, "value": value}
+                   "item_id": item_id, "field": field, "value": value, **progress}
+
+        def finish(status):
+            if link:
+                if field == "publication":
+                    summary.pop("verified_steps")
+                else:
+                    summary["verified_steps"] += 1
+            result = {**summary, "status": status}
+            try:
+                _save_attempt(review, result)
+            except OSError:
+                raise MutationUncertain("Could not persist the confirmed response") from None
+            return {"ok": True, **result}
+
+        if recover:
+            digest = hashlib.sha256(json.dumps(item.values, sort_keys=True).encode()).hexdigest()
+            if any(intent.get(k) != v for k, v in summary.items()) or intent["expected_fields"] != digest:
+                raise MutationUncertain("Check the original issue link attempt")
+            try:
+                check(fresh)
+            except TaskError:
+                raise MutationUncertain("The issue does not confirm the attempted link") from None
+            return finish("recovered")
+        check(fresh)
         nonce = secrets.token_hex(16) if apply is None else intent["nonce"]
         digest = [nonce, [str(c) for c in configs], fresh["signature"], row, summary]
         token = hashlib.sha256(json.dumps(digest, sort_keys=True).encode()).hexdigest()
         if apply is None:
-            state.write_json(review, {**summary, "nonce": nonce, "token": token, "status": "preview"})
+            _save_attempt(review, {**summary, "nonce": nonce, "token": token, "status": "preview"})
             return {"ok": True, **summary, "status": "preview", "review_token": token}
         if token != apply:
             raise TaskError("invalid_review", "The requested change no longer matches the review.")
@@ -427,20 +538,15 @@ def update(number, key, field, value, *, apply=None, recover=False):
             final = source.scan(for_update=True)
             if [s._config for s in _destinations()] != configs or final["signature"] != fresh["signature"]:
                 raise ConfigurationError("Destination changed")
-            if _unique(final["items"], key) != (item_id, observed):
-                raise TaskError("changed_card", "Recheck the card and its supporting evidence.")
+            check(final)
             _exclude_legacy(store.path, item)
-            state.write_json(review, {**summary, "status": "uncertain", "content_id": item.content_id,
-                                      "expected_fields": expected_fields})
+            _save_attempt(review, {**summary, "status": "uncertain", "content_id": item.content_id,
+                                   "expected_fields": expected_fields})
 
         actual = source.set_field(item_id, field, value, expected=item, before_send=before_send)
         if actual != expected:
             raise MutationUncertain("Check the full card after the attempted write")
-        try:
-            state.write_json(review, {**summary, "status": "confirmed"})
-        except OSError:
-            raise MutationUncertain("Could not persist the confirmed response") from None
-        return {"ok": True, **summary, "status": "confirmed"}
+        return finish("confirmed")
 
 
 def dispatch(args):
@@ -448,6 +554,9 @@ def dispatch(args):
         if args.command == "portfolio-update":
             field = "state" if args.state is not None else "next_step"
             result = update(args.number, args.key, field, getattr(args, field), apply=args.apply, recover=args.recover)
+        elif args.command == "portfolio-link-issue":
+            result = link_issue(args.number, args.key, args.item_id, args.issue_url, args.state, args.next_step,
+                                apply=args.apply, recover=args.recover)
         else:
             result = reconcile(dry_run=args.dry_run, accept_fields=args.accept_fields)
     except TaskError as exc:

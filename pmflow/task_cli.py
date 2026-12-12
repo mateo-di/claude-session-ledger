@@ -12,15 +12,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pmflow import paths
-from pmflow.task_policy import IDENTIFIER, TEXT_FIELDS, TaskContext, TaskPolicy
+from pmflow.task_policy import (
+    HOOK_CLIENTS,
+    IDENTIFIER,
+    TEXT_FIELDS,
+    TaskContext,
+    TaskPolicy,
+)
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
 
 if TYPE_CHECKING:
     from pmflow.task_sync import TaskSync
 
-HOOK_CLIENTS = (
-    "codex", "claude", "opencode", "agy", "gemini", "cursor", "omp", "pi", "copilot", "amp", "qwen", "grok",
-)
 CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStart", "Stop")

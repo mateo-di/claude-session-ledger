@@ -1,7 +1,6 @@
 #!/usr/bin/env -S python3 -I
 """Map native agent hook events to opt-in, local PM task checks."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -9,12 +8,12 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pmflow import hookguard, paths, state
-from pmflow.task_cli import HOOK_CLIENTS
-from pmflow.task_policy import IDENTIFIER, TaskPolicy, _config_path
+from pmflow.task_policy import HOOK_CLIENTS, IDENTIFIER, TaskPolicy, _config_path
 from pmflow.task_store import Execution, TaskError, TaskStore
 
 PATCH_PREFIXES = (
@@ -333,11 +332,23 @@ def _record_unbound(client: str, execution: Execution, store: TaskStore) -> None
         state.write_json(file, {"checkpoints": [*checkpoints[-127:], sample]})
 
 
-def main() -> None:
+def _arguments():
+    # The adapters use just these two forms on every edit.
+    argv = sys.argv[1:]
+    match argv:
+        case ["--client", client] | ["--client", client, "--enforce"] if client in HOOK_CLIENTS:
+            return SimpleNamespace(client=client, enforce=len(argv) == 3)
+
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", choices=HOOK_CLIENTS, required=True)
     parser.add_argument("--enforce", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main() -> None:
+    args = _arguments()
     if hookguard.headless():
         return
     if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
