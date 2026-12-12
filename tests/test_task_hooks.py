@@ -100,6 +100,31 @@ class TaskHooksTest(unittest.TestCase):
         self.store.set_modes(destination=self.context.destination, hook_mode="observe")
         self.assertFalse(self.denied(self.run_hook("codex")))
 
+    def test_native_edit_skips_cli_imports_and_preserves_parser_fallback(self):
+        payload = json.dumps({
+            "hook_event_name": "PreToolUse", "cwd": str(self.repo), "session_id": "fixture-session",
+            "tool_name": "apply_patch", "tool_input": "*** Begin Patch\n*** Add File: safe.txt\n+ok\n*** End Patch",
+        })
+
+        def invoke(*args):
+            return subprocess.run(
+                [sys.executable, "-I", "-X", "importtime", str(HOOK), *args],
+                input=payload, env=self.env, cwd=self.repo, capture_output=True, text=True, check=False, timeout=5,
+            )
+
+        direct = invoke("--client", "codex", "--enforce")
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        self.assertTrue(self.denied(json.loads(direct.stdout)))
+        modules = {line.rsplit("|", 1)[-1].strip() for line in direct.stderr.splitlines()}
+        self.assertIn("pmflow.task_policy", modules)
+        self.assertFalse({"argparse", "pmflow.task_cli", "uuid"} & modules)
+        fallback = invoke("--enforce", "--client=codex")
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertEqual(fallback.stdout, direct.stdout)
+        invalid = invoke("--client", "codex", "--unknown")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("--unknown", invalid.stderr)
+
     def test_task_can_be_resumed_across_clients_without_sharing_execution_identity(self):
         key = self.capture("codex")
         self.assertFalse(self.denied(self.run_hook("codex")))
