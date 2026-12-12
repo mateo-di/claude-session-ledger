@@ -7,8 +7,10 @@ import re
 import stat
 import subprocess
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import urlsplit
 
 import tomllib
@@ -28,6 +30,7 @@ CREDENTIAL = re.compile(
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
 TEXT_FIELDS = ("title", "next_step", "blocker", "unblock", "pause_reason", "evidence")
+PROJECT_KEY = re.compile(rf"{IDENTIFIER.pattern}(?:/{IDENTIFIER.pattern})*")
 
 
 def _config_path() -> Path:
@@ -143,6 +146,62 @@ class TaskContext:
 
 
 @dataclass(frozen=True)
+class TrackingDestination:
+    id: str
+    profile: str
+    provider: str
+    version: int
+    account: str | None
+    target: str | None
+    board_url: str | None
+    options: dict | None
+    seal: str | None = None
+    configuration_fingerprint: str | None = None
+
+
+def _tracking_destinations(conf: dict, default: str) -> tuple[dict[str, TrackingDestination], dict[str, str]]:
+    entries = conf.get("destinations", [])
+    projects = conf.get("project_destinations", {})
+    if not isinstance(entries, list) or not isinstance(projects, dict):
+        raise TypeError("Invalid project routing")
+    routes = {}
+    identities = set()
+    if isinstance(legacy := conf.get("github"), dict):
+        identities.add(("personal", "github-projects", str(legacy.get("login")).casefold(),
+                        str(legacy.get("project_id"))))
+    for entry in entries:
+        if set(entry) - {"id", "profile", "provider", "version", "account", "target", "board_url", "options"}:
+            raise ValueError("Unknown destination setting")
+        key, profile, provider, account, target = (entry[name] for name in (
+            "id", "profile", "provider", "account", "target",
+        ))
+        version, url, options = entry["version"], entry.get("board_url"), entry.get("options", {})
+        if (not all(IDENTIFIER.fullmatch(value) for value in (key, provider))
+                or not all(isinstance(value, str) and re.fullmatch(r"[!-~]{1,512}", value)
+                           for value in (account, target))
+                or profile != "personal" or type(version) is not int or version < 1
+                or not isinstance(options, dict) or key in routes):
+            raise ValueError("Invalid destination")
+        if url is not None:
+            _url_parts(url)
+        if key == default and ("github" in conf or "board_url" in conf):
+            raise ValueError("Conflicting definitions of the default destination")
+        identity = (profile, provider, account.casefold(), target)
+        if identity in identities:
+            raise ValueError("Duplicate provider account and target")
+        identities.add(identity)
+        seal = hashlib.sha256(json.dumps((key, profile, provider, version, account, target)).encode()).hexdigest()
+        configuration = hashlib.sha256(json.dumps(entry, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        routes[key] = TrackingDestination(key, profile, provider, version, account, target, url, options,
+                                          seal, configuration)
+    allowed = {*routes, default}
+    if any(not PROJECT_KEY.fullmatch(project) or route not in allowed
+           for project, route in projects.items()):
+        raise ValueError("Unknown project destination")
+    return routes, projects
+
+
+@dataclass(frozen=True)
 class TaskPolicy:
     destination: str
     personal_roots: tuple[Path, ...]
@@ -153,6 +212,9 @@ class TaskPolicy:
     board_url: str | None
     fingerprint: str
     github: dict | None = None
+    tracking_destinations: Mapping[str, TrackingDestination] | None = None
+    project_destinations: Mapping[str, str] | None = None
+    context_fingerprint: str | None = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> "TaskPolicy":
@@ -188,14 +250,35 @@ class TaskPolicy:
             # The provider parses this section separately. Its authorization and field
             # mapping still belong to the configuration the operator captured against.
             github = json.dumps(conf.get("github"), sort_keys=True, default=str)
+            routes, projects = _tracking_destinations(conf, destination)
         except FileNotFoundError:
             raise TaskError("policy_missing", "Configure owner-controlled pm-flow/tasks.toml to enable tasks.") from None
         except (OSError, KeyError, AttributeError, TypeError, ValueError):
             raise TaskError("policy_config", "Invalid or untrusted task policy configuration.") from None
-        fingerprint = hashlib.sha256(repr((destination, personal_roots, excluded_roots, sorted(categories),
-                                           sorted(repositories.items()), tuple(links), board, github)).encode()).hexdigest()
+        context = (destination, personal_roots, excluded_roots, sorted(categories),
+                   sorted(repositories.items()), tuple(links))
+        fingerprint = hashlib.sha256(repr((*context, board, github)).encode()).hexdigest()
+        context_fingerprint = hashlib.sha256(repr(context).encode()).hexdigest()
         return cls(destination, personal_roots, excluded_roots, frozenset(categories),
-                   repositories, tuple(links), board, fingerprint, conf.get("github"))
+                   repositories, tuple(links), board, fingerprint, conf.get("github"),
+                   MappingProxyType(routes), MappingProxyType(projects), context_fingerprint)
+
+    def tracking_destination(self, destination: str) -> TrackingDestination:
+        route = (self.tracking_destinations or {}).get(destination)
+        if route is not None:
+            return route
+        if destination == self.destination:
+            return TrackingDestination(destination, "personal", "github-projects", 1, None, None,
+                                       self.board_url, self.github)
+        raise TaskError("queued_context_revoked", "The tracking destination is no longer authorized.")
+
+    def destination_for(self, project: str | None) -> str:
+        return (self.project_destinations or {}).get(project, self.destination)
+
+    def fingerprint_for(self, route: TrackingDestination) -> str:
+        if route.seal is None:
+            return self.fingerprint
+        return hashlib.sha256(f"{self.context_fingerprint}:{route.configuration_fingerprint}".encode()).hexdigest()
 
     def _allowed_worktree(self, top: Path, common: Path) -> None:
         allowed = {expected for root, expected in self.repositories.items()
@@ -222,7 +305,10 @@ class TaskPolicy:
 
     def context(
         self, cwd: str | Path, *, category: str | None = None, targets: tuple[str | Path, ...] = (),
+        project: str | None = None,
     ) -> TaskContext:
+        route = self.tracking_destination(self.destination_for(project if project is not None else category))
+        fingerprint = self.fingerprint_for(route)
         try:
             launch = Path(cwd).resolve(strict=True)
             if not Path(cwd).is_absolute() or not launch.is_dir() or any(not str(target) for target in targets):
@@ -251,7 +337,7 @@ class TaskPolicy:
                     raise TaskError("unknown_context", "An effective path has an unresolved Git worktree.")
                 self._allowed_worktree(top, common)
                 scope = f"repo:{common}"
-                context_id = f"{self.fingerprint}:{top}:{_directory_identity(top)}:{_directory_identity(common)}"
+                context_id = f"{fingerprint}:{top}:{_directory_identity(top)}:{_directory_identity(common)}"
             else:
                 if not category or category not in self.categories:
                     raise TaskError("category_required", "A task without a repo requires an explicit personal category.")
@@ -264,21 +350,27 @@ class TaskPolicy:
                     raise TaskError("unknown_context", "An effective path has an unresolved Git worktree.")
                 top = None
                 scope = f"category:{category}"
-                context_id = f"{self.fingerprint}:{scope}:{root}:{_directory_identity(root)}"
-            origin = QueueOrigin(str(launch), category, _directory_identity(launch), self.fingerprint)
+                context_id = f"{fingerprint}:{scope}:{root}:{_directory_identity(root)}"
+            if route.seal is not None:
+                context_id += f":route:{route.seal}"
+            origin = QueueOrigin(str(launch), category, _directory_identity(launch), fingerprint)
         except (OSError, StopIteration, ValueError, RuntimeError):
             raise TaskError("unknown_context", "Could not determine the effective task context.") from None
-        return TaskContext("personal", self.destination, scope, context_id, launch, top, category, origin)
+        return TaskContext(route.profile, route.id, scope, context_id, launch, top, category, origin)
 
     def authorize_queued_task(self, operation: dict[str, object]) -> TaskContext:
         """Re-resolve local outbox provenance under a freshly loaded policy before dispatch."""
         cwd = operation.get("origin_cwd")
         category = operation.get("origin_category")
-        if (operation.get("policy_fingerprint") != self.fingerprint or not isinstance(cwd, str)
-                or (category is not None and not isinstance(category, str))):
+        project = operation.get("project")
+        if (not isinstance(cwd, str) or (category is not None and not isinstance(category, str))
+                or (project is not None and not isinstance(project, str))):
+            raise TaskError("queued_context_revoked", "Queued task provenance is missing or its policy changed.")
+        route = self.tracking_destination(self.destination_for(project if project is not None else category))
+        if operation.get("policy_fingerprint") != self.fingerprint_for(route):
             raise TaskError("queued_context_revoked", "Queued task provenance is missing or its policy changed.")
         try:
-            current = self.context(cwd, category=category)
+            current = self.context(cwd, category=category, project=project)
         except TaskError:
             raise TaskError("queued_context_revoked", "The queued task context is no longer authorized.") from None
         expected = {
