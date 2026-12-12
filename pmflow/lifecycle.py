@@ -5,7 +5,7 @@ close_session, so counters, durations and last_activity are computed the same wa
 """
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 def now_iso() -> str:
@@ -53,22 +53,28 @@ def open_session(data: dict, focus, now: str) -> dict:
 
 
 def close_session(data: dict, summary: str, commits=None, todos=None,
-                  ended_at: str | None = None, abandoned: bool = False) -> tuple[int, int, int]:
+                  ended_at: str | None = None, abandoned: bool = False, *, inferred: bool = False) -> tuple[int, int, int]:
     """Close current_session into history; returns (duration, commits, todos).
 
-    Duration is ended_at minus started (ended_at defaults to now). An abandoned close
-    counts no time and leaves last_activity alone: abandonment is not activity.
+    An inferred span over a day is evidence of elapsed time only. An abandoned
+    close counts no time and leaves last_activity alone.
     """
     current = data["current_session"]
     ended = ended_at or now_iso()
     started = current.get("started")
 
     duration = 0
+    details = session_details(current)
     start_dt, end_dt = parse_iso(started), parse_iso(ended)
     if start_dt and end_dt and end_dt < start_dt:
         ended, end_dt = started, start_dt  # a close never predates its start
     if not abandoned and start_dt and end_dt:
-        duration = max(0, int((end_dt - start_dt).total_seconds() / 60))
+        elapsed = end_dt - start_dt
+        minutes = elapsed // timedelta(minutes=1)
+        if inferred and elapsed > timedelta(days=1):
+            details["inferred_elapsed_minutes"] = minutes
+        else:
+            duration = minutes
 
     commits = commits if commits is not None else count(current.get("commits"))
     todos = todos if todos is not None else count(current.get("completed_todos"))
@@ -80,7 +86,7 @@ def close_session(data: dict, summary: str, commits=None, todos=None,
         "commits": commits,
         "completed_todos": todos,
         "summary": summary,
-        **session_details(current),
+        **details,
     }
     data.setdefault("sessions_history", []).append(entry)
 
@@ -99,5 +105,5 @@ def auto_close(data: dict, ended_at: str | None = None) -> None:
     current = data.get("current_session")
     if current is None:
         return
-    close_session(data, "[auto-closed] Session was not properly ended", ended_at=ended_at)
+    close_session(data, "[auto-closed] Session was not properly ended", ended_at=ended_at, inferred=True)
     print(f"WARN: Auto-closed previous session (started {current.get('started')})", file=sys.stderr)
