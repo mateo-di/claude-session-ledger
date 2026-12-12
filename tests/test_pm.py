@@ -374,6 +374,62 @@ class TestNoLockFile(unittest.TestCase):
 
 
 class TestMigrateUnderLock(unittest.TestCase):
+    def migrate(self, data):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        project = root / "projects" / "old"
+        project.mkdir(parents=True)
+        path = project / state.STATE_NAME
+        dump(path, data)
+        env = {"HOME": str(root), "PATH": os.environ["PATH"]}
+
+        def run(*args):
+            subprocess.run([str(PM), "migrate", *args], env=env, check=True, capture_output=True)
+            return path.read_bytes()
+
+        self.assertEqual(path.read_bytes(), run("--dry-run"))
+        first = run()
+        self.assertEqual(first, run())
+        return json.loads(first)
+
+    def test_v1_nested_metadata_and_active_session_are_kept(self):
+        old = {
+            "version": "1.0", "stats": {"tests_total": 98, "last_activity": "2026-12-10"},
+            "health": {"days_since_activity": 4, "last_activity": "2026-12-06"},
+            "links": {"release": "v2", "github": {"repo": "example"}, "worktree": "other"},
+            "current_session": {"started": "2026-12-10", "commits": [{"sha": "a"}]},
+            "sessions_history": [{"duration_minutes": 31}],
+        }
+        migrated = self.migrate(old)
+        self.assertEqual("3.0", migrated["version"])
+        for name in ("stats", "health", "links"):
+            self.assertEqual(old[name], {key: migrated[name][key] for key in old[name]})
+        for name in ("current_session", "sessions_history"):
+            self.assertEqual(old[name], migrated[name])
+
+    def test_unversioned_custom_conflicts_and_related_extras(self):
+        old = {
+            "custom": {"x": 1, "legacy_x": 2, "pr": "prior", "metadata": {"a": 3}},
+            "x": 3, "pr": {"number": 2}, "links": {"pr": {"number": 4}, "branch": "b"},
+            "metadata": {"a": 4}, "related": {"branch": "other", "extra": "x"},
+            "session": {"active": True, "started": "2026-12-10", "commits": 4, "extra": 5},
+        }
+        migrated = self.migrate(old)
+        custom = migrated["custom"]
+        self.assertEqual(old["custom"], {key: custom[key] for key in old["custom"]})
+        for value in (3, {"number": 2}, {"number": 4}, {"a": 4}, old["related"]):
+            self.assertIn(value, custom.values())
+        self.assertEqual("b", migrated["links"]["branch"])
+        self.assertEqual(4, migrated["current_session"]["commits"])
+        self.assertEqual(5, migrated["current_session"]["extra"])
+
+    def test_inactive_session_is_retained_and_future_version_is_untouched(self):
+        session = {"active": False, "focus": "finished"}
+        migrated = self.migrate({"version": "2.0", "session": session})
+        self.assertIsNone(migrated["current_session"])
+        self.assertEqual(session, migrated["custom"]["session"])
+        future = {"version": "4.0", "links": {"x": 3}}
+        self.assertEqual(future, self.migrate(future))
+
     def test_concurrent_change_is_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
