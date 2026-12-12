@@ -1,19 +1,26 @@
-"""Read-only reconciliation of explicitly enrolled personal GitHub Projects."""
+"""Read-only portfolio scans and separately reviewed single-field updates."""
 
 import hashlib
 import json
 import os
 import re
+import secrets
+import sqlite3
 import stat
 from collections import Counter
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 
 from pmflow import state
 from pmflow.github_projects import (
     _FIELDS,
     BoardConfig,
+    ConcurrentEdit,
     ConfigurationError,
     GitHubProjects,
+    Item,
+    MutationUncertain,
     ReadError,
     _check_cursor,
     _connection,
@@ -21,8 +28,15 @@ from pmflow.github_projects import (
     _object,
 )
 from pmflow.paths import data_dir
-from pmflow.task_policy import IDENTIFIER, _config_path, _path_value, _read_config
-from pmflow.task_store import TaskError
+from pmflow.task_policy import (
+    IDENTIFIER,
+    TaskPolicy,
+    _config_path,
+    _path_value,
+    _read_config,
+)
+from pmflow.task_store import TaskError, TaskStore
+from pmflow.task_sync import _STATE_NAMES, _signature
 
 
 def _column(key, name, kind):
@@ -106,25 +120,30 @@ class PortfolioBoard(GitHubProjects):
             raise ReadError("Pull request identity or state changed")
         return pull["state"]
 
-    def scan(self):
-        board = self.verify()
+    def scan(self, *, for_update=False):
+        board = self._write_board() if for_update else self.verify()
+        query = _ITEMS.replace("[NOT_ARCHIVED]", "[NOT_ARCHIVED, ARCHIVED]") if for_update else _ITEMS
         items = {}
         seen = set()
         after = None
         while True:
-            project = self._verify_page(self._call(_ITEMS, {
+            project = self._verify_page(self._call(query, {
                 "owner": self._config.login, "number": self._config.number, "after": after,
             }))
             page, after = _connection(project.get("items"))
             for row in page:
                 item = self._parse_item(row, board)
-                if item.archived or item.id in items:
+                if (item.archived and not for_update) or item.id in items:
                     raise ReadError("Unexpected portfolio item")
                 record = {"content_id": item.content_id, "values": {}}
                 items[item.id] = record
+                if item.archived:
+                    record["archived"] = True
                 if item.url:
                     if _issue_parts(item.url)[0] != self._config.login.casefold():
                         record["excluded"] = True
+                        if for_update and row["task_key"] is not None:
+                            record["values"]["task_key"] = self._read_value(row["task_key"], board.fields["task_key"])
                         continue
                     issue = row["content"]
                     if issue["state"] not in ("OPEN", "CLOSED"):
@@ -136,10 +155,13 @@ class PortfolioBoard(GitHubProjects):
                         value = self._read_value(_object(row[key]), field)
                         if value is not None:
                             values[key] = value
-                if values.get("state") == "En revisión" and values.get("evidence"):
+                if not item.archived and values.get("state") == "En revisión" and values.get("evidence"):
                     record["pull_state"] = self._pull_state(values["evidence"])
             if after is None:
-                return {"number": self._config.number, "items": items}
+                result = {"number": self._config.number, "items": items}
+                if for_update:
+                    result["signature"] = _signature(self._config, board)
+                return result
             _check_cursor(after, seen)
 
 
@@ -216,32 +238,35 @@ def _review(board, previous, today):
     return findings
 
 
-def reconcile(*, dry_run=False, accept_fields=None):
-    boards = _destinations()
-    login = boards[0]._config.login
-    root = data_dir()
+@contextmanager
+def _snapshot(root, login):
     path = root / "portfolio.json"
-    snapshot = {"version": 1, "login": login, "boards": {}}
-    findings = []
-    count = 0
-    today = datetime.now().astimezone().date()
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(root / "portfolio.lock", flags, 0o600), "a") as lock:
         if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
             raise ValueError("Untrusted portfolio lock")
         state.flock_exclusive(lock.fileno(), 0, "portfolio")
-        old = {}
         try:
-            info = path.lstat()
+            TaskStore._check_file(path)
         except FileNotFoundError:
-            previous = {}
+            old = {"boards": {}}
         else:
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise ValueError("Untrusted portfolio snapshot")
             old = state.read_json(path)
             if old["version"] != 1 or old["login"] != login:
                 raise ValueError("Portfolio account changed")
-            previous = _object(old["boards"])
+        yield path, old
+
+
+def reconcile(*, dry_run=False, accept_fields=None):
+    boards = _destinations()
+    login = boards[0]._config.login
+    root = data_dir()
+    snapshot = {"version": 1, "login": login, "boards": {}}
+    findings = []
+    count = 0
+    today = datetime.now().astimezone().date()
+    with _snapshot(root, login) as (path, old):
+        previous = _object(old["boards"])
         for source in boards:
             project_id = source._config.project_id
             board = source.scan()
@@ -273,12 +298,168 @@ def reconcile(*, dry_run=False, accept_fields=None):
             "review_token": None if dry_run else token}
 
 
+def _unique(items, key):
+    matches = [(item_id, row) for item_id, row in items.items()
+               if key in (row["values"].get("task_key"), row.get("binding", {}).get("key"))]
+    if len(matches) != 1:
+        raise TaskError("ambiguous_card", "Review missing or duplicate portfolio keys.")
+    item_id, row = matches[0]
+    if (row.get("missing") or row.get("excluded") or row.get("archived") or "reference_values" in row
+            or row["values"].get("publication") != "Confirmada" or row["values"].get("task_key") != key
+            or sum(other["content_id"] == row["content_id"] for other in items.values()) != 1):
+        raise TaskError("unavailable_card", "Check card identity, publication and pending changes.")
+    return item_id, row
+
+
+def _exclude_legacy(path, item):
+    # A legacy card could have had its visible key edited on GitHub.
+    try:
+        TaskStore._check_file(path)
+    except FileNotFoundError:
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        mode = db.execute("SELECT value FROM task_settings WHERE name='sync_mode'").fetchone()
+        if not mode or mode[0] not in ("manual", "auto"):
+            raise TaskError("paused", "Task synchronization is paused.")
+        linked = db.execute("SELECT 1 FROM tasks WHERE issue_url=? COLLATE NOCASE", (item.url,)).fetchone()
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='task_deliveries'").fetchone():
+            linked = linked or db.execute("SELECT 1 FROM task_deliveries WHERE item_id=? OR content_id=?",
+                                          (item.id, item.content_id)).fetchone()
+        if linked:
+            raise TaskError("legacy_task", "Use the task outbox for this item.")
+
+
+def _change(row, field, value):
+    values = row["values"]
+    if field == "next_step":
+        # Do not inherit any repository links or URL exceptions from the pilot.
+        policy = TaskPolicy("portfolio", (), (), frozenset(), {}, (), None, "")
+        value = policy.text(field, value)
+    elif field == "state" and value in _STATE_NAMES:
+        value = _STATE_NAMES[value]
+    else:
+        raise TaskError("invalid_field", "Only state and next step changes are supported.")
+    target = {**values, field: value}
+    current = values.get("state")
+    status = target["state"]
+    evidence = target.get("evidence", "").strip()
+    if status == "Terminada" and row.get("issue"):
+        evidence = row.get("issue_state") == "CLOSED" and row.get("state_reason") == "COMPLETED"
+    if (current not in _STATE_NAMES.values() or current == "Terminada" or values.get(field) == value
+            or (status != "Terminada" and not target.get("next_step", "").strip())
+            or (status == "Bloqueada" and not (target.get("blocker", "").strip() and target.get("unblock", "").strip()))
+            or (status == "Pausada" and not target.get("pause_reason", "").strip())
+            or (status in ("En revisión", "Terminada") and not evidence)):
+        raise TaskError("invalid_change", "Check status and supporting fields before updating this card.")
+    return value
+
+
+def _recover(source, intent, review, key):
+    config = source._config
+    if (intent.get("status") != "uncertain" or intent["owner"] != config.login
+            or intent["project_id"] != config.project_id or intent["board"] != config.number or intent["key"] != key):
+        raise TaskError("missing_attempt", "No uncertain update matches this destination.")
+    item_id, record = _unique(source.scan(for_update=True)["items"], key)
+    digest = hashlib.sha256(json.dumps(record["values"], sort_keys=True).encode()).hexdigest()
+    if (item_id != intent["item_id"] or record["content_id"] != intent["content_id"]
+            or digest != intent["expected_fields"]):
+        raise MutationUncertain("The observed card does not confirm the attempted update.")
+    state.write_json(review, {**intent, "status": "recovered"})
+    return {"ok": True, "board": config.number, "key": key, "item_id": item_id, "status": "recovered"}
+
+
+def update(number, key, field, value, *, apply=None, recover=False):
+    if not IDENTIFIER.fullmatch(key) or re.fullmatch(r"PM-[0-9]+", key, re.IGNORECASE):
+        raise TaskError("invalid_key", "Use a non-pilot portfolio key.")
+    sources = _destinations()
+    source = next((s for s in sources if s._config.number == number), None)
+    if not source:
+        raise ConfigurationError("Board is not enrolled")
+    config = source._config
+    configs = [s._config for s in sources]
+    root = data_dir()
+    review = root / "portfolio-write.json"
+    store = TaskStore(root / "tasks.sqlite3")
+    with _snapshot(root, config.login) as (_, snapshot), store.dispatch_lock(config.project_id):
+        try:
+            TaskStore._check_file(review)
+        except FileNotFoundError:
+            intent = {}
+        else:
+            intent = state.read_json(review)
+        if recover:
+            if apply is not None:
+                raise TaskError("invalid_review", "Recovery cannot send a change.")
+            return _recover(source, intent, review, key)
+        if intent.get("status") == "uncertain":
+            raise MutationUncertain("Verify the last attempt before another send")
+        if apply is not None and (intent.get("status") != "preview" or intent.get("token") != apply):
+            raise TaskError("invalid_review", "Preview the update before applying it.")
+        saved = snapshot["boards"].get(config.project_id)
+        if not saved or saved["number"] != number:
+            raise TaskError("missing_snapshot", "Run a portfolio scan first.")
+        item_id, row = _unique(saved["items"], key)
+        if row.get("binding") != {"key": key, "content_id": row["content_id"]}:
+            raise TaskError("unbound_card", "Review this card's original binding.")
+        value = _change(row, field, value)
+        item = Item(item_id, row["content_id"], "Issue" if row.get("issue") else "DraftIssue",
+                    row.get("issue"), False, row["values"])
+        _exclude_legacy(store.path, item)
+        fresh = source.scan(for_update=True)
+        match, observed = _unique(fresh["items"], key)
+        if match != item_id or {**observed, "binding": row["binding"]} != row:
+            raise TaskError("changed_card", "Refresh the portfolio before reviewing the change.")
+        summary = {"owner": config.login, "board": number, "project_id": config.project_id, "key": key,
+                   "item_id": item_id, "field": field, "value": value}
+        nonce = secrets.token_hex(16) if apply is None else intent["nonce"]
+        digest = [nonce, [str(c) for c in configs], fresh["signature"], row, summary]
+        token = hashlib.sha256(json.dumps(digest, sort_keys=True).encode()).hexdigest()
+        if apply is None:
+            state.write_json(review, {**summary, "nonce": nonce, "token": token, "status": "preview"})
+            return {"ok": True, **summary, "status": "preview", "review_token": token}
+        if token != apply:
+            raise TaskError("invalid_review", "The requested change no longer matches the review.")
+
+        expected = replace(item, values={**item.values, field: value})
+        expected_fields = hashlib.sha256(json.dumps(expected.values, sort_keys=True).encode()).hexdigest()
+
+        def before_send():
+            final = source.scan(for_update=True)
+            if [s._config for s in _destinations()] != configs or final["signature"] != fresh["signature"]:
+                raise ConfigurationError("Destination changed")
+            if _unique(final["items"], key) != (item_id, observed):
+                raise TaskError("changed_card", "Recheck the card and its supporting evidence.")
+            _exclude_legacy(store.path, item)
+            state.write_json(review, {**summary, "status": "uncertain", "content_id": item.content_id,
+                                      "expected_fields": expected_fields})
+
+        actual = source.set_field(item_id, field, value, expected=item, before_send=before_send)
+        if actual != expected:
+            raise MutationUncertain("Check the full card after the attempted write")
+        try:
+            state.write_json(review, {**summary, "status": "confirmed"})
+        except OSError:
+            raise MutationUncertain("Could not persist the confirmed response") from None
+        return {"ok": True, **summary, "status": "confirmed"}
+
+
 def dispatch(args):
     try:
-        result = reconcile(dry_run=args.dry_run, accept_fields=args.accept_fields)
-    except (ConfigurationError, TaskError):
+        if args.command == "portfolio-update":
+            field = "state" if args.state is not None else "next_step"
+            result = update(args.number, args.key, field, getattr(args, field), apply=args.apply, recover=args.recover)
+        else:
+            result = reconcile(dry_run=args.dry_run, accept_fields=args.accept_fields)
+    except TaskError as exc:
+        result = {"ok": False, "error": exc.code}
+    except MutationUncertain:
+        result = {"ok": False, "error": "mutation_uncertain"}
+    except ConcurrentEdit:
+        result = {"ok": False, "error": "changed_card"}
+    except ConfigurationError:
         result = {"ok": False, "error": "portfolio_configuration"}
-    except (ReadError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError, state.LockBusy):
+    except (ReadError, KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError,
+            state.LockBusy, sqlite3.Error):
         result = {"ok": False, "error": "portfolio_unavailable"}
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json_output else 2))
     if not result["ok"]:

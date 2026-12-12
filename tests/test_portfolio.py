@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -22,7 +23,13 @@ from test_github_projects import (
 )
 
 from pmflow import legacy, portfolio
-from pmflow.github_projects import ConfigurationError, ReadError
+from pmflow.github_projects import (
+    ConcurrentEdit,
+    ConfigurationError,
+    MutationUncertain,
+    ReadError,
+)
+from pmflow.task_store import TaskError
 
 
 def card(key="IMP-00", *, identifier="A", state="Pendiente", issue=False, **values):
@@ -42,6 +49,11 @@ def card(key="IMP-00", *, identifier="A", state="Pendiente", issue=False, **valu
         else:
             row[name] = field_value(name, value)
     return row
+
+
+def item_page(row):
+    values = [row[name] for name in FIELD_NAMES if row[name] is not None]
+    return envelope(node={**row, "fieldValues": page(values)})
 
 
 def cards(*rows, after=None, **changes):
@@ -213,3 +225,177 @@ class PortfolioTest(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 portfolio.reconcile()
         self.request.assert_not_called()
+
+    def preview(self, row=None, *, field="next_step", value="Review report"):
+        row = row or card()
+        self.check(board_result(), cards(row))
+        self.request.side_effect = [board_result(), cards(row)]
+        result = portfolio.update(7, "IMP-00", field, value)
+        self.assertEqual("preview", result["status"])
+        self.assertFalse(self.mutations())
+        return result["review_token"]
+
+    def mutations(self):
+        return [call.args[2]["input"] for call in self.request.call_args_list
+                if call.args[1].lstrip().startswith("mutation")]
+
+    def test_one_reviewed_field_only_and_no_token_replay(self):
+        token = self.preview()
+        self.request.side_effect = [
+            board_result(), cards(card()), board_result(), item_page(card()), board_result(), cards(card()),
+            envelope(updateProjectV2ItemFieldValue={"projectV2Item": card()}),
+            item_page(card(next_step="Review report")),
+        ]
+        change = (7, "IMP-00", "next_step", "Review report")
+        result = portfolio.update(*change, apply=token)
+        self.assertEqual("confirmed", result["status"])
+        self.assertEqual([{"projectId": PROJECT_ID, "itemId": "A", "fieldId": "F_next_step",
+                           "value": {"text": "Review report"}}], self.mutations())
+        with self.assertRaises(TaskError):
+            portfolio.update(*change, apply=token)
+        self.assertEqual(1, len(self.mutations()))
+        self.assertFalse((self.data / "tasks.sqlite3").exists())
+
+    def test_issue_state_only_on_another_board(self):
+        other = {"number": 9, "id": "PVT_other", "url": "https://github.com/users/example/projects/9"}
+        self.config.write_text(self.config.read_text() + '[[destinations]]\nnumber = 9\nproject_id = "PVT_other"\n')
+        row = card(issue=True)
+        updated = card(issue=True, state="Terminada")
+        for current in (row, updated):
+            current["project"]["id"] = other["id"]
+        board = board_result(**other)
+        self.check(board_result(), cards(), board, cards(row, **other))
+        self.request.side_effect = [
+            board, cards(row, **other), board, cards(row, **other), board,
+            item_page(row), board, cards(row, **other),
+            envelope(updateProjectV2ItemFieldValue={"projectV2Item": row}),
+            item_page(updated),
+        ]
+        change = (9, "IMP-00", "state", "done")
+        token = portfolio.update(*change)["review_token"]
+        self.assertEqual("confirmed", portfolio.update(*change, apply=token)["status"])
+        self.assertEqual([{"projectId": "PVT_other", "itemId": "A", "fieldId": "F_state",
+                           "value": {"singleSelectOptionId": "O_state_5"}}], self.mutations())
+
+    def test_review_rejects_changed_value_or_config(self):
+        token = self.preview()
+        self.request.side_effect = [board_result(), cards(card())] * 2
+        with self.assertRaises(TaskError):
+            portfolio.update(7, "IMP-00", "next_step", "Other", apply=token)
+        self.config.write_text(self.config.read_text() + '[[destinations]]\nnumber = 9\nproject_id = "PVT_other"\n')
+        with self.assertRaises(TaskError):
+            portfolio.update(7, "IMP-00", "next_step", "Review report", apply=token)
+        self.assertFalse(self.mutations())
+
+    def test_missing_moved_archived_changed_and_duplicate_cards_cannot_apply(self):
+        token = self.preview()
+        moved = card()
+        moved["project"]["id"] = "PVT_other"
+        archived = card()
+        archived["isArchived"] = True
+        for fresh in (cards(), cards(moved), cards(archived), cards(card(identifier="B")),
+                      cards(card(next_step="Other")), cards(card(), card(identifier="B")),
+                      cards(card(publication="Incompleta"))):
+            self.request.side_effect = [board_result(), fresh]
+            with self.assertRaises((ReadError, TaskError)):
+                portfolio.update(7, "IMP-00", "next_step", "Review report", apply=token)
+        self.assertFalse(self.mutations())
+
+    def test_pending_drift_or_foreign_issue_does_not_offer_review(self):
+        self.check(board_result(), cards(card()))
+        self.check(board_result(), cards(card(next_step="Changed")))
+        with self.assertRaises(TaskError):
+            portfolio.update(7, "IMP-00", "state", "in_progress")
+        foreign = card(issue=True)
+        foreign["content"]["url"] = "https://github.com/employer/repo/issues/1"
+        self.check(board_result(), cards(foreign))
+        with self.assertRaises(TaskError):
+            portfolio.update(7, "IMP-00", "state", "in_progress")
+        self.assertFalse(self.mutations())
+
+    def test_pilot_keys_and_existing_legacy_deliveries_never_use_portfolio(self):
+        for key in ("PM-7", "pm-8", "PM-003"):
+            with self.assertRaises(TaskError):
+                portfolio.update(7, key, "state", "in_progress")
+        self.check(board_result(), cards(card()))
+        db_path = self.data / "tasks.sqlite3"
+        db_path.touch(mode=0o600)
+        db = sqlite3.connect(db_path)
+        try:
+            db.executescript("CREATE TABLE task_settings(name, value); INSERT INTO task_settings VALUES ('sync_mode', 'auto');"
+                             "CREATE TABLE tasks(issue_url); CREATE TABLE task_deliveries(item_id, content_id);"
+                             "INSERT INTO task_deliveries VALUES ('A', 'legacy');")
+        finally:
+            db.close()
+        with self.assertRaises(TaskError):
+            portfolio.update(7, "IMP-00", "state", "in_progress")
+        self.assertFalse(self.mutations())
+
+    def test_linked_issue_must_be_completed_even_with_text_evidence(self):
+        for issue_state, reason in (("OPEN", None), ("CLOSED", "NOT_PLANNED")):
+            row = card(issue=True, evidence="Reviewed")
+            row["content"].update(state=issue_state, stateReason=reason)
+            self.check(board_result(), cards(row))
+            with self.assertRaises(TaskError):
+                portfolio.update(7, "IMP-00", "state", "done")
+        self.assertFalse(self.mutations())
+
+    def test_reopened_linked_issue_invalidates_an_otherwise_valid_review(self):
+        row = card(issue=True)
+        token = self.preview(row, field="state", value="done")
+        reopened = card(issue=True)
+        reopened["content"].update(state="OPEN", stateReason="REOPENED")
+        self.request.side_effect = [board_result(), cards(row), board_result(), item_page(row),
+                                    board_result(), cards(reopened)]
+        with self.assertRaises(TaskError) as caught:
+            portfolio.update(7, "IMP-00", "state", "done", apply=token)
+        self.assertEqual("changed_card", caught.exception.code)
+        self.assertFalse(self.mutations())
+
+    def test_pausing_after_review_prevents_dispatch(self):
+        token = self.preview()
+        portfolio.TaskStore().set_modes(destination="pilot", sync_mode="paused")
+        with self.assertRaises(TaskError) as caught:
+            portfolio.update(7, "IMP-00", "next_step", "Review report", apply=token)
+        self.assertEqual("paused", caught.exception.code)
+        self.assertFalse(self.mutations())
+
+    def test_invalid_field_or_sensitive_text_never_dispatched(self):
+        self.check(board_result(), cards(card()))
+        for field, value in (("state", "done"), ("state", "blocked"), ("state", "paused"),
+                             ("state", "in_review"), ("state", "pending"), ("evidence", "text"),
+                             ("next_step", "/Users/example/file"), ("next_step", "password=test-value"),
+                             ("next_step", "https://github.com/employer/repo/issues/1")):
+            with self.assertRaises(TaskError):
+                portfolio.update(7, "IMP-00", field, value)
+        self.assertFalse(self.mutations())
+
+    def test_last_moment_edit_and_uncertain_response(self):
+        token = self.preview()
+        change = (7, "IMP-00", "next_step", "Review report")
+        self.request.side_effect = [board_result(), cards(card()), board_result(), item_page(card(next_step="Later"))]
+        with self.assertRaises(ConcurrentEdit):
+            portfolio.update(*change, apply=token)
+        self.assertFalse(self.mutations())
+        self.request.side_effect = [
+            board_result(), cards(card()), board_result(), item_page(card()), board_result(), cards(card()),
+            {"errors": [{"message": "timeout"}]},
+        ]
+        with self.assertRaises(MutationUncertain):
+            portfolio.update(*change, apply=token)
+        with self.assertRaises(MutationUncertain):
+            portfolio.update(*change, apply=token)
+        with self.assertRaises(MutationUncertain):
+            portfolio.update(*change)
+        self.request.side_effect = [board_result(), cards(card()), board_result(), cards(card(next_step="Review report"))]
+        with self.assertRaises(MutationUncertain):
+            portfolio.update(7, "IMP-00", None, None, recover=True)
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["pm", "portfolio-update", "7", "IMP-00", "--recover", "--json"]),
+            redirect_stdout(output),
+        ):
+            legacy.main()
+        self.assertEqual("recovered", json.loads(output.getvalue())["status"])
+        self.assertEqual("recovered", json.loads((self.data / "portfolio-write.json").read_text())["status"])
+        self.assertEqual(1, len(self.mutations()))

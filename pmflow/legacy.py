@@ -1136,6 +1136,17 @@ def main():
     portfolio_mode.add_argument("--accept-fields", metavar="TOKEN", help="Acknowledge the saved field changes locally")
     p_portfolio.set_defaults(func=run_portfolio)
 
+    p_update = subparsers.add_parser("portfolio-update", help="Preview or confirm one adopted portfolio field")
+    p_update.add_argument("number", type=int, help="Personal GitHub Project number")
+    p_update.add_argument("key", help="Existing portfolio key")
+    change = p_update.add_mutually_exclusive_group(required=True)
+    change.add_argument("--state", help="pending, in_progress, in_review, blocked, paused, or done")
+    change.add_argument("--next-step", help="New next step in plain text")
+    change.add_argument("--recover", action="store_true", help="Check an uncertain update without sending")
+    p_update.add_argument("--apply", metavar="TOKEN", help="Send only the previously reviewed change")
+    p_update.add_argument("--json", dest="json_output", action="store_true")
+    p_update.set_defaults(func=run_portfolio)
+
     args = parser.parse_args()
     if args.command == "session-end" and args.abandoned and (
         args.summary is not None or args.commits is not None or args.todos is not None
