@@ -480,6 +480,11 @@ class CoordinationTest(unittest.TestCase):
         for name, key in (("alpha", "PM-1"), ("beta", "PM-2")):
             found = self.run_routed(policy, "find", "Publicar", "--project", name)["tasks"]
             self.assertEqual([task["task_key"] for task in found], [key])
+        listed = self.run_routed(policy, "list")["tasks"]
+        self.assertEqual([(task["task_key"], task["destination"]) for task in listed],
+                         [("PM-1", "alpha-board"), ("PM-2", "beta-board")])
+        found = self.run_routed(policy, "find", "Publicar")["tasks"]
+        self.assertEqual([task["task_key"] for task in found], ["PM-1", "PM-2"])
 
         class Sync:
             def __init__(self, store):

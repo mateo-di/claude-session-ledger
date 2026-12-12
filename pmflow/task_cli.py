@@ -267,11 +267,12 @@ def _run(args: argparse.Namespace) -> dict:
         filtering = {"view": args.view} if command == "list" else {"query": args.query, "scope": context.scope}
         if command == "find" and args.query.startswith("https://"):
             filtering["query"] = policy.issue_url(args.query, context)
-        destination = context.destination
+        destinations = _destinations(policy)
         if command == "find" and args.project:
             filtering["project"] = _project(args.project, context, policy)
-            destination = _route(policy, context, filtering["project"], targets).destination
-        return {"tasks": [_public(task) for task in store.list(context.profile, destination, **filtering)]}
+            destinations = (_route(policy, context, filtering["project"], targets).destination,)
+        return {"tasks": [_public(task) for destination in destinations
+                          for task in store.list(context.profile, destination, **filtering)]}
 
     if command == "queue":
         sync = TaskSync(store)
