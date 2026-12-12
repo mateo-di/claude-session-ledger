@@ -236,16 +236,18 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         return {"decision": "observe", "route": "unsupported"}
     execution = execution_for(client, event)
     launch_id = event.get("launch_id") if client == "opencode" else None
-    if kind in WORKER_EVENTS and (client != "opencode" or not execution):
+    if kind in WORKER_EVENTS and client != "opencode":
         return {"decision": "observe", "route": "worker_unbound"}
     if kind == "CancelWorker":
-        if _identifier(launch_id):
+        if execution and _identifier(launch_id):
             store.cancel_worker_launch(launch_id, execution, "personal")
         return {"decision": "observe", "route": "worker_cancelled"}
+    unresolved_worker = client == "opencode" and bool(event.get("parent_unknown"))
     cwd = event.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
-        if (enabled and client == "opencode" and kind == "PreToolUse" and event.get("parent_unknown")
-                and tool_targets(client, event) is not None and store.modes()["hook_mode"] == "enforce"):
+        if (enabled and (kind == "PrepareWorker" or (
+                unresolved_worker and kind == "PreToolUse" and tool_targets(client, event) is not None
+        )) and store.modes()["hook_mode"] == "enforce"):
             return {"decision": "blocked", "route": "unknown_context", "reason": UNKNOWN_ID}
         return {"decision": "observe", "route": "unknown_context", "reason": UNKNOWN_ID}
     targets = tool_targets(client, event) if kind == "PreToolUse" else None
@@ -283,7 +285,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 "decision": "blocked", "route": "changed_context",
                 "reason": "Effective work scope changed. Start a session in the target scope before editing.",
             }
-        if exc.code == "unknown_context" and targets is not None and enforce:
+        if exc.code == "unknown_context" and (targets is not None or kind == "PrepareWorker") and enforce:
             physical = Path(cwd).resolve()
             if (any(physical.is_relative_to(root) for root in policy.repositories)
                     and not any(physical.is_relative_to(root) for root in policy.excluded_roots)):
@@ -304,13 +306,16 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 if kind == "Stop" and execution:
                     return {"decision": "observe", "route": "unbound_checkpoint"}
                 if targets is not None:
-                    return {"decision": "blocked" if enforce and execution else "observe",
+                    return {"decision": "blocked" if enforce and (execution or unresolved_worker) else "observe",
                             "route": "category_required", "reason": "Bind a task with an explicit personal category.",
                             "visible": True}
                 break
         return {"decision": "observe", "route": "outside_scope"}
 
     if kind == "PrepareWorker":
+        if not execution:
+            return {"decision": "blocked" if enforce else "observe", "route": "identity_unverified",
+                    "reason": UNKNOWN_ID}
         try:
             launch_id = store.prepare_worker_launch(execution, **launch.store_args())
         except (TaskError, sqlite3.Error):
@@ -346,7 +351,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}
 
     if not execution:
-        decision = "blocked" if enforce and client == "opencode" and event.get("parent_unknown") else "observe"
+        decision = "blocked" if enforce and unresolved_worker else "observe"
         return {"decision": decision, "route": "identity_unverified", "reason": UNKNOWN_ID, "visible": True}
     reason = ("No durable PM task is linked. Run pm-scaffold.py task start or resume before editing. "
               f"Use {_execution_options(execution)}.")
@@ -399,7 +404,8 @@ def _arguments():
 
 def main() -> None:
     args = _arguments()
-    if hookguard.headless():
+    headless = hookguard.headless()
+    if headless and args.client != "opencode":
         return
     if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
         return
@@ -409,12 +415,18 @@ def main() -> None:
         return
     if not isinstance(native, dict):
         return
+    if headless:
+        if native.get("hook_event_name") == "PrepareWorker":
+            print(json.dumps({"decision": "observe", "route": "headless"}))
+        return
     hookguard.capture(args.client, native, entry="task-tracking")
     payload = native_payload(args.client, native)
     policy = None
     store = None
     try:
         if not os.path.lexists(_config_path()):
+            if args.client == "opencode" and payload.get("hook_event_name") == "PrepareWorker":
+                print(json.dumps({"decision": "observe", "route": "policy_missing"}))
             if args.client == "agy" and native.get("hookEventName") == "PreToolUse":
                 print(json.dumps({"decision": "ask"}))
             return

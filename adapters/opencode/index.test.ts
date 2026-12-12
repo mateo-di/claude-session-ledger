@@ -22,7 +22,7 @@ mock.module("node:child_process", () => ({
           if (payload.hook_event_name === "PrepareWorker" && bound.has(actor)) {
             const launch_id = `launch-${payloads.length}`
             launches.set(launch_id, bound.get(actor)!)
-            result = { launch_id, enforcing: true }
+            result = { decision: "observe", route: "worker_prepared", launch_id, enforcing: true }
           } else if (payload.hook_event_name === "PrepareWorker") {
             result = { decision: "blocked", reason: "Bind the parent task first" }
           } else if (payload.hook_event_name === "SubagentStart" && payload.launch_id && launches.has(payload.launch_id)) {

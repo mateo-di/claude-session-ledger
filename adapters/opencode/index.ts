@@ -105,7 +105,10 @@ export default Plugin.define({
           }
           const { identity } = await eventIdentity(context.sessionID)
           const prepared = await evaluate({ ...identity, hook_event_name: "PrepareWorker" }, enforce)
-          if (prepared.decision === "blocked") throw new Error(prepared.reason)
+          if (prepared.decision === "blocked"
+              || (enforce && (prepared.decision !== "observe" || !prepared.route || prepared.route === "unavailable"))) {
+            throw new Error(prepared.reason ?? "PM Flow could not verify the delegation context.")
+          }
           if (!prepared.launch_id) return execute(input, context)
           let linked = false
           const forwarded = Object.defineProperties({}, {

@@ -241,8 +241,31 @@ class TaskHooksTest(unittest.TestCase):
         self.assertEqual((binding["task_key"], binding["frozen"]), (first, 1))
         self.assertFalse(self.denied(self.run_hook("claude", **worker_id)))
 
+    def test_opencode_prepare_requires_verified_git_in_a_configured_checkout(self):
+        tools = self.data / "fixture-bin"
+        tools.mkdir()
+        git = tools / "git"
+        git.write_text("#!/bin/sh\nexit 2\n")
+        git.chmod(0o700)
+        self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
+        denied = self.run_hook("opencode", hook_event_name="PrepareWorker")
+        self.assertTrue(self.denied(denied))
+        self.assertEqual(denied["route"], "unknown_context")
+        excluded = self.run_hook("opencode", cwd=str(self.excluded), hook_event_name="PrepareWorker")
+        self.assertFalse(self.denied(excluded))
+        self.assertEqual(excluded["route"], "outside_scope")
+
     def test_opencode_worker_reservation_survives_parent_switch_and_is_consumed_once(self):
         self.assertTrue(self.denied(self.run_hook("opencode", hook_event_name="PrepareWorker")))
+        for cwd in (None, str(self.repo), str(self.personal)):
+            with self.subTest(cwd=cwd):
+                self.assertTrue(self.denied(self.run_hook(
+                    "opencode", cwd=cwd, parent_unknown=True, hook_event_name="PrepareWorker",
+                )))
+                self.assertTrue(self.denied(self.run_hook("opencode", cwd=cwd, parent_unknown=True)))
+        self.assertFalse(self.denied(self.run_hook(
+            "opencode", cwd=str(self.excluded), parent_unknown=True, hook_event_name="PrepareWorker",
+        )))
         self.assertFalse(self.denied(self.run_hook(
             "opencode", hook_event_name="PrepareWorker", enforce=False,
         )))
