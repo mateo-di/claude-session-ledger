@@ -44,18 +44,6 @@ class RoutedPolicy:
         return context._replace(destination=self.destination_for(project or category))
 
 
-class LegacyPolicy:
-    """A policy from before project routes, with one destination for every task."""
-
-    def __init__(self, policy: TaskPolicy) -> None:
-        self._policy = policy
-
-    def __getattr__(self, name):
-        if name in ("destination_for", "tracking_destination", "tracking_destinations"):
-            raise AttributeError(name)
-        return getattr(self._policy, name)
-
-
 class CoordinationTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -431,7 +419,7 @@ class CoordinationTest(unittest.TestCase):
         single = self.apply(self.signal("start", ref="goal-single", title="Única", next_step="Medir"),
                             Execution("codex", "single", "single"))["task"]
         self.assertEqual(single["destination"], "fixture-board")
-        kept = task_cli._existing(self.store, LegacyPolicy(self.policy), self.context, reference=single["task_key"])
+        kept = task_cli._existing(self.store, self.policy, self.context, reference=single["task_key"])
         self.assertEqual((kept.destination, kept.scope), ("fixture-board", self.context.scope))
 
         policy.routes["alpha"] = "moved-board"
@@ -499,15 +487,18 @@ class CoordinationTest(unittest.TestCase):
         self.assertEqual(queued, {"sync_mode": "manual", "operations": [
             {"destination": "fixture-board"}, {"destination": "alpha-board"}, {"destination": "beta-board"},
         ]})
-        self.assertEqual(self.run_routed(LegacyPolicy(self.policy), "queue", sync=Sync)["operations"],
+        self.assertEqual(self.run_routed(self.policy, "queue", sync=Sync)["operations"],
                          [{"destination": "fixture-board"}])
 
-    def test_cli_drains_every_configured_destination_when_the_policy_routes_projects(self):
+    def test_cli_drains_every_configured_destination(self):
         class Sync:
+            def __init__(self, store):
+                pass
+
             def sync(self, profile, destination=None, *, automatic=False):
                 return {"profile": profile, "destination": destination, "automatic": automatic}
 
-        self.assertEqual(task_cli._drain(Sync(), LegacyPolicy(self.policy), self.context, True),
-                         {"profile": "personal", "destination": "fixture-board", "automatic": True})
-        self.assertEqual(task_cli._drain(Sync(), RoutedPolicy(self.policy, {}), self.context, False),
-                         {"profile": "personal", "destination": None, "automatic": False})
+        for automatic in (False, True):
+            argv = ["sync", *(["--automatic"] if automatic else [])]
+            self.assertEqual(self.run_routed(self.policy, *argv, sync=Sync),
+                             {"profile": "personal", "destination": None, "automatic": automatic})
