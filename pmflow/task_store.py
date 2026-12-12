@@ -1,5 +1,7 @@
 """Durable task state and execution bindings, with a revisioned outbound queue."""
 
+from __future__ import annotations
+
 import fcntl
 import hashlib
 import json
