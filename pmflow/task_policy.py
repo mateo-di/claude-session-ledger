@@ -7,9 +7,9 @@ import re
 import stat
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import tomllib
@@ -132,8 +132,8 @@ def _directory_identity(path: Path) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
-@dataclass(frozen=True)
-class TaskContext:
+# Keep dataclass generation and its inspect dependency off the edit hook's cold path.
+class TaskContext(NamedTuple):
     profile: str
     destination: str
     scope: str
@@ -148,8 +148,7 @@ class TaskContext:
                 "context_id": self.context_id}
 
 
-@dataclass(frozen=True)
-class TrackingDestination:
+class TrackingDestination(NamedTuple):
     id: str
     profile: str
     provider: str
@@ -204,8 +203,7 @@ def _tracking_destinations(conf: dict, default: str) -> tuple[dict[str, Tracking
     return routes, projects
 
 
-@dataclass(frozen=True)
-class TaskPolicy:
+class TaskPolicy(NamedTuple):
     destination: str
     personal_roots: tuple[Path, ...]
     excluded_roots: tuple[Path, ...]

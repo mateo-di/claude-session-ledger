@@ -11,9 +11,9 @@ import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from pmflow.paths import data_dir
 
@@ -71,15 +71,13 @@ class TaskError(Exception):
         self.details = details
 
 
-@dataclass(frozen=True)
-class Execution:
+class Execution(NamedTuple):
     client: str
     session_id: str
     execution_id: str
 
 
-@dataclass(frozen=True)
-class QueueOrigin:
+class QueueOrigin(NamedTuple):
     cwd: str
     category: str | None
     directory_identity: str

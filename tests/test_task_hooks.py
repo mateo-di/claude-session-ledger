@@ -117,7 +117,7 @@ class TaskHooksTest(unittest.TestCase):
         self.assertTrue(self.denied(json.loads(direct.stdout)))
         modules = {line.rsplit("|", 1)[-1].strip() for line in direct.stderr.splitlines()}
         self.assertIn("pmflow.task_policy", modules)
-        self.assertFalse({"argparse", "pmflow.task_cli", "uuid"} & modules)
+        self.assertFalse({"argparse", "dataclasses", "pmflow.task_cli", "uuid"} & modules)
         fallback = invoke("--enforce", "--client=codex")
         self.assertEqual(fallback.returncode, 0, fallback.stderr)
         self.assertEqual(fallback.stdout, direct.stdout)
