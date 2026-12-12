@@ -1,7 +1,6 @@
 """The local pm task subcommands and their structured output."""
 
 import argparse
-import inspect
 import json
 import math
 import os
@@ -139,7 +138,17 @@ def _project_routes(policy: TaskPolicy) -> bool:
 
     A policy without project routes keeps its single destination for every task.
     """
-    return "project" in inspect.signature(policy.context).parameters
+    return hasattr(policy, "destination_for")
+
+
+def _destinations(policy: TaskPolicy) -> tuple[str, ...]:
+    """Every destination the policy routes tasks to, its default first."""
+    routes = policy.tracking_destinations if _project_routes(policy) else None
+    return tuple(dict.fromkeys((policy.destination, *(routes or ()))))
+
+
+def _board_url(policy: TaskPolicy, destination: str) -> str | None:
+    return policy.tracking_destination(destination).board_url if _project_routes(policy) else policy.board_url
 
 
 def _route(policy: TaskPolicy, context: TaskContext, project: str, targets: tuple = ()) -> TaskContext:
@@ -165,10 +174,9 @@ def _existing(
     return routed
 
 
-def _drain(sync: "TaskSync", context: TaskContext, automatic: bool) -> dict:
-    """Drain every configured destination when synchronization supports it, else the context's one."""
-    destination = inspect.signature(sync.sync).parameters.get("destination")
-    if destination is not None and destination.default is not inspect.Parameter.empty:
+def _drain(sync: "TaskSync", policy: TaskPolicy, context: TaskContext, automatic: bool) -> dict:
+    """Drain every configured destination when the policy routes projects, else the context's one."""
+    if _project_routes(policy):
         return sync.sync(context.profile, automatic=automatic)
     return sync.sync(context.profile, context.destination, automatic=automatic)
 
@@ -232,7 +240,7 @@ def _run(args: argparse.Namespace) -> dict:
 
     if command == "open":
         task = store.resume(reference, **scope)
-        url = policy.issue_url(task["issue_url"], context) if task["issue_url"] else policy.board_url
+        url = policy.issue_url(task["issue_url"], context) if task["issue_url"] else _board_url(policy, context.destination)
         return {"task_key": task["task_key"], "url": url, "kind": "issue" if task["issue_url"] else "board"}
 
     if command == "update":
@@ -256,13 +264,17 @@ def _run(args: argparse.Namespace) -> dict:
         filtering = {"view": args.view} if command == "list" else {"query": args.query, "scope": context.scope}
         if command == "find" and args.query.startswith("https://"):
             filtering["query"] = policy.issue_url(args.query, context)
+        destination = context.destination
         if command == "find" and args.project:
             filtering["project"] = _project(args.project, context, policy)
-        return {"tasks": [_public(task) for task in store.list(context.profile, context.destination, **filtering)]}
+            destination = _route(policy, context, filtering["project"], targets).destination
+        return {"tasks": [_public(task) for task in store.list(context.profile, destination, **filtering)]}
 
     if command == "queue":
-        return {"operations": TaskSync(store).queue(context.profile, context.destination),
-                "sync_mode": store.modes(context.destination)["sync_mode"]}
+        sync = TaskSync(store)
+        return {"operations": [operation for destination in _destinations(policy)
+                               for operation in sync.queue(context.profile, destination)],
+                "sync_mode": store.modes(policy.destination)["sync_mode"]}
 
     if command == "sync":
         sync = TaskSync(store)
@@ -270,7 +282,7 @@ def _run(args: argparse.Namespace) -> dict:
             return sync.check()
         if args.audit is not None:
             return sync.audit(context.profile, context.destination, after=args.audit)
-        return _drain(sync, context, args.automatic)
+        return _drain(sync, policy, context, args.automatic)
 
     if command == "reconcile":
         task = store.resume(reference, **scope)
@@ -279,7 +291,7 @@ def _run(args: argparse.Namespace) -> dict:
     if command == "mode":
         if args.sync_mode == "auto" and not args.reviewed_queue:
             raise TaskError("queue_review_required", "Review the queue before enabling automatic synchronization.")
-        return store.set_modes(destination=context.destination, hook_mode=args.hook_mode, sync_mode=args.sync_mode)
+        return store.set_modes(destination=policy.destination, hook_mode=args.hook_mode, sync_mode=args.sync_mode)
 
     raise TaskError("unknown_command", "Unknown task command.")
 

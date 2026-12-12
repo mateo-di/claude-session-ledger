@@ -54,6 +54,14 @@ CREATE TABLE task_bindings (
 );
 CREATE TABLE task_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+# Added without a schema version change, so existing stores gain it on their next write.
+# It holds the task revision each launched worker last saw, so a late worker event cannot
+# overwrite a newer change.
+ORIGINS = """CREATE TABLE IF NOT EXISTS task_origins (
+    profile TEXT NOT NULL, client TEXT NOT NULL, session_id TEXT NOT NULL, execution_id TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+    PRIMARY KEY (profile, client, session_id, execution_id)
+)"""
 
 
 class TaskError(Exception):
@@ -232,10 +240,11 @@ class TaskStore:
         return dict(row)
 
     @staticmethod
-    def _locate(db: sqlite3.Connection, profile: str, reference: str) -> dict:
+    def _locate(db: sqlite3.Connection, profile: str, reference: str, destination: str | None = None) -> dict:
         rows = db.execute(
-            "SELECT * FROM tasks WHERE profile=? AND (id=? OR task_key=? OR issue_url=?) ORDER BY rowid",
-            (profile, reference, reference.upper(), reference),
+            """SELECT * FROM tasks WHERE profile=? AND (id=? OR task_key=? OR issue_url=?)
+               AND (? IS NULL OR destination=?) ORDER BY rowid""",
+            (profile, reference, reference.upper(), reference, destination, destination),
         ).fetchall()
         if not rows:
             raise TaskError("task_not_found", "No task matches that reference.")
@@ -317,7 +326,31 @@ class TaskStore:
             raise TaskError("stale_binding", "Parent task changed before worker launch.")
         result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen")}
         self._bind(db, result, worker, context_id, frozen=True)
+        # A duplicate launch keeps the revision the worker first saw, so a stale worker stays stale.
+        db.execute(ORIGINS)
+        db.execute(
+            """INSERT INTO task_origins VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(profile,client,session_id,execution_id)
+               DO UPDATE SET task_id=excluded.task_id, revision=excluded.revision WHERE task_id!=excluded.task_id""",
+            (profile, worker.client, worker.session_id, worker.execution_id, result["id"], result["revision"]),
+        )
         return result
+
+    @staticmethod
+    def _origin(db: sqlite3.Connection, execution: Execution | None, task: dict) -> tuple | None:
+        """The launched worker's origin on this task, refused when someone else changed the task since."""
+        if execution is None:
+            return None
+        db.execute(ORIGINS)
+        key = (task["profile"], execution.client, execution.session_id, execution.execution_id)
+        row = db.execute(
+            "SELECT task_id, revision FROM task_origins WHERE profile=? AND client=? AND session_id=? AND execution_id=?",
+            key,
+        ).fetchone()
+        if row is None or row["task_id"] != task["id"]:
+            return None
+        if row["revision"] != task["revision"]:
+            raise TaskError("stale_signal", "The task changed after this worker last saw it.")
+        return key
 
     @staticmethod
     def _request(
@@ -514,7 +547,12 @@ class TaskStore:
         self, db: sqlite3.Connection, reference: str, *, profile: str, destination: str, scope: str,
         context_id: str, changes: dict, execution: Execution | None = None, request_id: str | None = None,
         reopen: bool = False, progress: bool = False, origin: QueueOrigin | None = None,
+        actor: Execution | None = None,
     ) -> dict:
+        """Apply a change in an open transaction.
+
+        execution must hold the task's binding; actor, when it differs, only identifies who reports it.
+        """
         task = self._task(db, profile, destination, reference)
         self._check_scope(task, scope)
         if execution is not None:
@@ -526,6 +564,7 @@ class TaskStore:
         ]).encode()).hexdigest()
         if self._request(db, profile, destination, request_id, digest):
             return task
+        worker = self._origin(db, actor or execution, task)
         new = self._changes(task, changes, reopen=reopen, progress=progress)
         if new != task:
             new["revision"] += 1
@@ -536,6 +575,9 @@ class TaskStore:
                    closed_on=:closed_on WHERE id=:id""", new,
             )
             self._queue(db, new, context_id, origin)
+            if worker:
+                db.execute("""UPDATE task_origins SET revision=? WHERE profile=? AND client=? AND session_id=?
+                              AND execution_id=?""", (new["revision"], *worker))
         self._remember(db, new, request_id, digest)
         return new
 
