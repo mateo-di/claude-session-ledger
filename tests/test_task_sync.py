@@ -336,6 +336,75 @@ class TaskSyncTest(unittest.TestCase):
             self.assertEqual(json.loads(delivery["confirmed"])["next_step"], "Read the draft")
             self.assertEqual(json.loads(delivery["observed"])["next_step"], "Manual change")
 
+    def test_old_policy_audit_compares_confirmed_cards_without_changing_provenance_or_conflicts(self):
+        draft = self.capture()
+        issue = self.capture(issue_url=ISSUE_URL, title="Review linked issue")
+        self.mode("manual")
+        self.sync()
+        self.remote.calls.clear()
+        self.settings.write_text(self.settings.read_text().replace("example/repository", "example/another"))
+
+        def snapshot():
+            with self.store.transaction() as db:
+                return [tuple(row) for table in ("task_outbox", "task_deliveries")
+                        for row in db.execute(f"SELECT * FROM {table}")]
+
+        before = snapshot()
+        results = self.engine.audit("personal", DESTINATION)["audited"]
+        self.assertEqual(results, [
+            {"task_key": task["task_key"], "revision": 1, "status": "verified",
+             "read_only": True, "warning": "queued_context_revoked"}
+            for task in (draft, issue)
+        ])
+        self.remote.change("next_step", "Manual change")
+        linked = self.remote.items["issue-item"]
+        self.remote.items[linked.id] = replace(linked, content_id="another-issue")
+        drift = self.engine.audit("personal", DESTINATION)["audited"]
+        self.assertEqual([row["detail"] for row in drift], ["remote_fields_changed", "remote_identity_changed"])
+        self.assertTrue(all(row["status"] == "conflict" and row["read_only"] for row in drift))
+        self.assertEqual(snapshot(), before)
+        self.update(draft, next_step="Revoked checkpoint")
+        self.assertEqual(self.sync()[-1]["detail"], "queued_context_revoked")
+        self.assertEqual(self.remote.calls, [])
+
+    def test_old_policy_audit_rejects_changed_board_destination_and_replaced_origin(self):
+        self.capture()
+        self.mode("manual")
+        self.sync()
+        initial = self.settings.read_text()
+        with patch.object(self.remote, "get_item", wraps=self.remote.get_item) as get_item:
+            for old, new in (("PVT_fixture", "PVT_other"), (DESTINATION, "another-board")):
+                self.settings.write_text(initial.replace(old, new))
+                result = self.engine.audit("personal", DESTINATION)["audited"][0]
+                self.assertEqual(result["status"], "unavailable")
+            self.settings.write_text(initial.replace("example/repository", "example/another"))
+            self.personal.rename(self.root / "old")
+            self.personal.mkdir()
+            result = self.engine.audit("personal", DESTINATION)["audited"][0]
+            self.assertEqual(result["status"], "unavailable")
+            get_item.assert_not_called()
+
+    def test_policy_revoked_while_reading_audit_cannot_freeze_or_reconcile(self):
+        task = self.capture()
+        self.mode("manual")
+        self.sync()
+        initial = self.settings.read_text()
+        changed = initial.replace("example/repository", "example/another")
+        self.remote.change("next_step", "Remote edit")
+        self.remote.before_verify = lambda: self.settings.write_text(changed)
+        result = self.engine.audit("personal", DESTINATION)["audited"][0]
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(self.queue()[-1]["status"], "synced")
+        self.remote.before_verify = None
+        self.settings.write_text(initial)
+        self.engine.audit("personal", DESTINATION)
+        token = self.engine.reconcile(task["id"], DESTINATION)["review_token"]
+        self.settings.write_text(changed)
+        with self.assertRaises(TaskError) as error:
+            self.engine.reconcile(task["id"], DESTINATION, keep_local=token)
+        self.assertEqual(error.exception.code, "queued_context_revoked")
+        self.assertEqual(self.queue()[-1]["status"], "conflict")
+
     def test_read_only_audit_cannot_record_drift_against_a_new_revision(self):
         task = self.capture()
         self.mode("manual")

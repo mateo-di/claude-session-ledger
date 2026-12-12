@@ -146,6 +146,24 @@ def _authorize(operation: sqlite3.Row) -> tuple[TaskPolicy, dict, BoardConfig]:
     return policy, payload, _board_config(policy)
 
 
+def _historical_board(op: sqlite3.Row) -> BoardConfig:
+    """Allow comparison of an old confirmation only when its physical origin still matches."""
+    policy = TaskPolicy.load()
+    previous = op["policy_fingerprint"]
+    if (not previous or previous == policy.fingerprint or not op["origin_cwd"]
+            or not re.fullmatch(r"[0-9a-f]{64}", previous)):
+        raise TaskError("queued_context_revoked", "Missing or invalid historical policy.")
+    current = policy.context(op["origin_cwd"], category=op["origin_category"])
+    if (
+        (op["profile"], op["destination"], op["scope"]) != (current.profile, current.destination, current.scope)
+        or op["origin_cwd"] != current.origin.cwd
+        or op["origin_identity"] != current.origin.directory_identity
+        or op["context_id"] != previous + ":" + current.context_id.partition(":")[2]
+    ):
+        raise TaskError("queued_context_revoked", "The physical queued task context changed.")
+    return _board_config(policy)
+
+
 def _projection(payload: dict) -> dict[str, str]:
     fields = {name: payload.get(name) for name in _FIELDS if payload.get(name)}
     fields["state"] = _STATE_NAMES[payload["state"]]
@@ -330,8 +348,9 @@ class TaskSync:
         self._prepare()
         with self.store.transaction() as db:
             rows = db.execute(
-                """SELECT o.*,t.task_key,o.rowid AS audit_cursor FROM task_outbox o
+                """SELECT o.*,t.task_key,t.issue_url,o.rowid AS audit_cursor FROM task_outbox o
                    JOIN tasks t ON t.id=o.task_id AND t.revision=o.revision
+                       AND t.destination=o.destination AND t.profile=o.profile
                    WHERE o.destination=? AND o.profile=? AND o.status='synced' AND o.rowid>?
                    ORDER BY o.rowid LIMIT ?""",
                 (destination, profile, after, _AUDIT_PAGE_SIZE + 1),
@@ -351,11 +370,23 @@ class TaskSync:
                 delivery = db.execute(
                     "SELECT * FROM task_deliveries WHERE task_id=?", (op["task_id"],),
                 ).fetchone()
-            if not delivery or not delivery["item_id"] or not delivery["confirmed"]:
+            if not delivery or not delivery["item_id"] or not delivery["content_id"] or not delivery["confirmed"]:
                 return {**result, "status": "unavailable", "detail": "projection_missing"}
+            if delivery["destination"] != op["destination"]:
+                return {**result, "status": "unavailable", "detail": "github_destination_changed"}
             observed = None
+            read_only = False
             try:
-                _, payload, config = _authorize(op)
+                try:
+                    _, payload, config = _authorize(op)
+                except TaskError as error:
+                    if error.code != "queued_context_revoked":
+                        raise
+                    config = _historical_board(op)
+                    # Never reuse the old outbound payload. Only the confirmed item ID goes to GitHub.
+                    payload = {"issue_url": op["issue_url"]}
+                    read_only = True
+                    result.update(read_only=True, warning=error.code)
                 provider = self.provider(config)
                 if _signature(config, provider.verify()) != delivery["board_signature"]:
                     return {**result, "status": "unavailable", "detail": "github_destination_changed"}
@@ -374,10 +405,18 @@ class TaskSync:
             except ReadError:
                 return {**result, "status": "unavailable", "detail": "github_read_unavailable"}
 
-            with self.store.transaction(write=detail is not None) as db:
+            record = detail is not None and not read_only
+            if record:
+                try:
+                    _, _, current_config = _authorize(op)
+                except TaskError as error:
+                    return {**result, "status": "unavailable", "detail": error.code}
+                if current_config != config:
+                    return {**result, "status": "unavailable", "detail": "github_destination_changed"}
+            with self.store.transaction(write=record) as db:
                 if not self._current(db, op, synchronized=True):
                     return {**result, "status": "superseded"}
-                if detail is not None:
+                if record:
                     self._status(db, op, "conflict", detail)
                     db.execute(
                         "UPDATE task_deliveries SET conflict=?,observed=? WHERE task_id=?",
