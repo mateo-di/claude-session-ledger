@@ -100,6 +100,15 @@ class TaskHooksTest(unittest.TestCase):
         self.store.set_modes(destination=self.context.destination, hook_mode="observe")
         self.assertFalse(self.denied(self.run_hook("codex")))
 
+    def test_unbound_prompt_guides_coordination_without_capturing_raw_text(self):
+        prompt = "Fix the fixture-private-prompt issue"
+        result = self.run_hook("codex", hook_event_name="UserPromptSubmit", prompt=prompt)
+        context = result["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(self.store.list(self.context.profile, self.context.destination), [])
+        self.assertNotIn(prompt, context)
+        self.assertIn("task coordinate", context)
+        self.assertIn("--client codex --session fixture-session", context)
+
     def test_native_edit_skips_cli_imports_and_preserves_parser_fallback(self):
         payload = json.dumps({
             "hook_event_name": "PreToolUse", "cwd": str(self.repo), "session_id": "fixture-session",
@@ -231,6 +240,45 @@ class TaskHooksTest(unittest.TestCase):
         self.assertEqual(mode, "enforce")
         self.assertEqual((binding["task_key"], binding["frozen"]), (first, 1))
         self.assertFalse(self.denied(self.run_hook("claude", **worker_id)))
+
+    def test_worker_keeps_project_destination_only_while_authorized(self):
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "pm-flow" / "tasks.toml"
+        settings = config.read_text() + """
+[[destinations]]
+id = "sandbox-board"
+profile = "personal"
+provider = "fixture"
+version = 1
+account = "fixture-account"
+target = "mock-board-id"
+
+[project_destinations]
+"""
+        config.write_text(settings + '"team/mock-project" = "sandbox-board"\n')
+        context = TaskPolicy.load(config).context(self.repo, project="team/mock-project")
+        self.assertEqual(context.destination, "sandbox-board")
+        key = self.store.capture(
+            **context.store_args(), origin=context.origin, project="team/mock-project", title="Routed task",
+            next_step="Check the route", execution=Execution("opencode", "fixture-session", "fixture-session"),
+        )["task_key"]
+        allowed = {"decision": "allow", "route": "native_edit", "task_key": key}
+        self.assertEqual(self.run_hook("opencode"), allowed)
+        prompt = self.run_hook("opencode", hook_event_name="UserPromptSubmit")
+        self.assertIn(f"Bound task: {key}", prompt["context"])
+        worker = {"agent_id": "fixture-worker"}
+        self.run_hook("opencode", hook_event_name="SubagentStart", **worker)
+        default = self.capture("opencode")
+        self.assertEqual(self.run_hook("opencode")["task_key"], default)
+        self.assertEqual(self.run_hook("opencode", **worker), allowed)
+        (self.repo / "redirect").symlink_to(self.excluded, target_is_directory=True)
+        self.assertTrue(self.denied(self.run_hook(
+            "opencode", **worker, tool_input={"filePath": "redirect/target.txt"},
+        )))
+
+        config.write_text(settings + '"team/mock-project" = "fixture-board"\n')
+        self.assertTrue(self.denied(self.run_hook("opencode", **worker)))
+        prompt = self.run_hook("opencode", hook_event_name="UserPromptSubmit", **worker)
+        self.assertEqual(prompt["route"], "unbound")
 
     def test_native_symlink_and_patch_move_escape_are_denied_even_when_bound(self):
         (self.repo / "redirect").symlink_to(self.excluded, target_is_directory=True)

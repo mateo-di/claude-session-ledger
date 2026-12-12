@@ -207,8 +207,23 @@ def _summary(binding: dict | None, execution: Execution | None) -> str:
     if not execution:
         return f"{rule}\n{UNKNOWN_ID}"
     options = _execution_options(execution)
-    rule += (f"\nUse pm-scaffold.py task status {options}. Pass the same options to start, resume or update."
-             " Record progress, next action or a blocker before ending work on the task.")
+    if binding and binding["scope"].startswith("category:"):
+        options += f" --category {binding['scope'].removeprefix('category:')}"
+    rule += f"\nUse pm-scaffold.py task status {options} to check the current binding."
+    if not binding and execution.execution_id != execution.session_id:
+        return f"{rule}\nNo task inherited. Ask the parent coordinator to verify the worker binding before editing."
+    if binding and binding.get("frozen"):
+        rule += " Keep the task inherited at launch. Report progress or a blocker on that task only."
+    else:
+        rule += (
+            "\nBefore delegating or editing, coordinate the objective locally without asking the user to manage PM."
+            f" Use pm-scaffold.py task coordinate '<JSON>' {options} --json."
+            " Send v=1, a unique id per event (reuse it on retry), and kind."
+            " Use start with stable ref, title, next_step and the authorized project when known for a new objective,"
+            " resume with task for an existing one, and delegate with child for a known worker ID."
+            " Resolve ambiguous matches before editing. Use progress with next_step, block with blocker and unblock,"
+            " or close with verified evidence. Never copy prompts or private data into signals."
+        )
     if binding:
         return f"{rule}\nBound task: {binding['task_key']} ({binding['state']})."
     return f"{rule}\nThis execution has no task. Bind a task before a covered edit."
@@ -230,7 +245,9 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         parent_id = event.get("parent_agent_id") or execution.session_id
         if _identifier(parent_id):
             parent = Execution(client, execution.session_id, parent_id)
-    mode, previous = store.hook_state(policy.destination, parent or execution)
+    # Resolve the bound project's current route before checking the stored destination and context.
+    mode, previous = store.hook_state(None, parent or execution)
+    project = previous["project"] if previous else None
     enforce = enabled and mode == "enforce"
     category = previous["scope"].removeprefix("category:") if (
         previous and previous["scope"].startswith("category:")
@@ -239,12 +256,12 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
     launch = None
     if targets:
         try:
-            launch = policy.context(cwd, category=category, targets=targets)
+            launch = policy.context(cwd, category=category, targets=targets, project=project)
         except TaskError:
             target_verified = False
     try:
         if launch is None:
-            launch = policy.context(cwd, category=category)
+            launch = policy.context(cwd, category=category, project=project)
     except TaskError as exc:
         if previous and targets is not None and enforce:
             return {
