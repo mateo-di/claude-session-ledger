@@ -241,6 +241,37 @@ class TaskHooksTest(unittest.TestCase):
         self.assertEqual((binding["task_key"], binding["frozen"]), (first, 1))
         self.assertFalse(self.denied(self.run_hook("claude", **worker_id)))
 
+    def test_opencode_worker_reservation_survives_parent_switch_and_is_consumed_once(self):
+        self.assertTrue(self.denied(self.run_hook("opencode", hook_event_name="PrepareWorker")))
+        self.assertFalse(self.denied(self.run_hook(
+            "opencode", hook_event_name="PrepareWorker", enforce=False,
+        )))
+        task = self.capture("opencode")
+        prepared = self.run_hook("opencode", hook_event_name="PrepareWorker")
+        launch_id = prepared["launch_id"]
+        self.store.update(task, **self.context.store_args(), origin=self.context.origin,
+                          changes={"next_step": "Check the later revision"})
+        replacement = self.capture("opencode", "Replacement objective")
+        worker = {"agent_id": "first-worker"}
+        result = self.run_hook("opencode", hook_event_name="SubagentStart", **worker, launch_id=launch_id)
+        self.assertEqual(result["route"], "worker_launch")
+        self.assertEqual(self.run_hook("opencode", **worker)["task_key"], task)
+        self.assertEqual(self.run_hook("opencode")["task_key"], replacement)
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT revision FROM task_origins").fetchone()[0], 1)
+
+        replay = self.run_hook("opencode", hook_event_name="SubagentStart", agent_id="other", launch_id=launch_id)
+        self.assertEqual(replay["route"], "worker_unbound")
+        second = self.run_hook("opencode", hook_event_name="PrepareWorker")["launch_id"]
+        self.run_hook("opencode", hook_event_name="CancelWorker", launch_id=second)
+        cancelled = self.run_hook("opencode", hook_event_name="SubagentStart", agent_id="other", launch_id=second)
+        self.assertEqual(cancelled["route"], "worker_unbound")
+        self.assertTrue(self.denied(self.run_hook("opencode", parent_unknown=True)))
+        self.assertTrue(self.denied(self.run_hook("opencode", parent_unknown=True, cwd=None)))
+        self.assertFalse(self.denied(self.run_hook(
+            "opencode", parent_unknown=True, cwd=None, enforce=False,
+        )))
+
     def test_worker_keeps_project_destination_only_while_authorized(self):
         config = Path(self.env["XDG_CONFIG_HOME"]) / "pm-flow" / "tasks.toml"
         settings = config.read_text() + """
