@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from test_github_projects import (
     FIELD_NAMES,
+    ISSUE_URL,
     OPTIONS,
     PROJECT_ID,
     board_result,
@@ -54,6 +55,16 @@ def card(key="IMP-00", *, identifier="A", state="Pendiente", issue=False, **valu
 def item_page(row):
     values = [row[name] for name in FIELD_NAMES if row[name] is not None]
     return envelope(node={**row, "fieldValues": page(values)})
+
+
+def open_issue(step=0):
+    row = card("PLAN-1" if step >= 1 else None, issue=True, state="En curso" if step >= 2 else None,
+               next_step="Check fixture" if step >= 3 else None, publication="Confirmada" if step == 4 else None)
+    row["content"].update(state="OPEN", stateReason=None)
+    return row
+
+
+LINK = (7, "PLAN-1", "A", ISSUE_URL, "in_progress", "Check fixture")
 
 
 def cards(*rows, after=None, **changes):
@@ -238,6 +249,146 @@ class PortfolioTest(unittest.TestCase):
     def mutations(self):
         return [call.args[2]["input"] for call in self.request.call_args_list
                 if call.args[1].lstrip().startswith("mutation")]
+
+    def link_send(self, step, *, uncertain=False):
+        row = open_issue(step)
+        self.request.side_effect = [board_result(), cards(row)]
+        review = portfolio.link_issue(*LINK)
+        self.assertEqual("preview", review["status"])
+        self.assertEqual(step, review["verified_steps"])
+        self.assertEqual(step, len(self.mutations()))
+        self.request.side_effect = [
+            board_result(), cards(row), board_result(), item_page(row), board_result(), cards(row),
+            {"errors": [{"message": "timeout"}]} if uncertain else envelope(
+                updateProjectV2ItemFieldValue={"projectV2Item": row}),
+            item_page(open_issue(step + 1)),
+        ]
+        return portfolio.link_issue(*LINK, apply=review["review_token"])
+
+    def test_link_issue_reviews_each_field_and_publishes_last(self):
+        self.check(board_result(), cards(open_issue()))
+        for step, name in enumerate(("task_key", "state", "next_step", "publication")):
+            result = self.link_send(step)
+            self.assertEqual(("confirmed", name), (result["status"], result["field"]))
+            self.assertEqual("F_" + name, self.mutations()[-1]["fieldId"])
+            if step == 0:
+                with self.assertRaises(TaskError):
+                    portfolio.update(7, "PLAN-1", "next_step", "Another")
+                with self.assertRaises(TaskError):
+                    portfolio.link_issue(*LINK[:-1], "Another")
+                self.request.side_effect = [board_result(), cards(open_issue(1))]
+                portfolio.reconcile()
+        self.assertEqual({"singleSelectOptionId": "O_publication_1"}, self.mutations()[-1]["value"])
+        self.assertFalse(any("body" in call.args[1] or "addProject" in call.args[1]
+                             for call in self.request.call_args_list))
+        self.request.side_effect = [board_result(), cards(open_issue(4))]
+        portfolio.reconcile()
+        row = json.loads(self.path.read_text())["boards"][PROJECT_ID]["items"]["A"]
+        self.assertEqual("PLAN-1", row["binding"]["key"])
+        self.assertEqual(4, len(self.mutations()))
+
+    def test_link_issue_requires_blank_open_unbound_card_and_safe_arguments(self):
+        with self.assertRaises(TaskError):
+            portfolio.link_issue(*LINK)
+        blank = open_issue()
+        self.check(board_result(), cards(blank))
+        for index, value in ((0, 8), (1, "pm-123"), (2, "B"), (3, ISSUE_URL + "?ref=1"),
+                             (3, ISSUE_URL.replace("example", "other")), (3, ISSUE_URL + "1"),
+                             (4, "done"), (5, "/Users/example/path")):
+            args = list(LINK)
+            args[index] = value
+            with self.subTest(index=index, value=value), self.assertRaises((ConfigurationError, TaskError)):
+                portfolio.link_issue(*args)
+        for changed in (open_issue(1), card(issue=True), card(), dict(blank, blocker=field_value("blocker", "old"))):
+            self.check(board_result(), cards(changed))
+            with self.assertRaises(TaskError):
+                portfolio.link_issue(*LINK)
+        self.check(board_result(), cards(blank))
+        with self.assertRaises(TaskError):
+            portfolio.link_issue(*LINK)
+        self.assertFalse(self.mutations())
+
+    def test_link_issue_rejects_saved_missing_bindings_and_archived_conflicts(self):
+        blank = open_issue()
+        self.check(board_result(), cards(blank))
+        other = open_issue()
+        other["id"] = "B"
+        other["isArchived"] = True
+        for duplicate in (other, dict(card("PLAN-1", identifier="B"), isArchived=True)):
+            self.request.side_effect = [board_result(), cards(blank, after="more"), cards(duplicate)]
+            with self.assertRaises(TaskError):
+                portfolio.link_issue(*LINK)
+        self.check(board_result(), cards(blank, card("PLAN-1", identifier="B")))
+        self.check(board_result(), cards(blank))
+        with self.assertRaises(TaskError):
+            portfolio.link_issue(*LINK)
+        self.assertFalse(self.mutations())
+
+    def test_link_issue_rejects_legacy_issue_even_without_delivery(self):
+        self.check(board_result(), cards(open_issue()))
+        path = self.data / "tasks.sqlite3"
+        path.touch(mode=0o600)
+        db = sqlite3.connect(path)
+        try:
+            db.executescript("CREATE TABLE task_settings(name, value); INSERT INTO task_settings VALUES ('sync_mode', 'manual');"
+                             "CREATE TABLE tasks(issue_url);")
+            db.execute("INSERT INTO tasks VALUES (?)", (ISSUE_URL.upper(),))
+            db.commit()
+        finally:
+            db.close()
+        with self.assertRaises(TaskError) as caught:
+            portfolio.link_issue(*LINK)
+        self.assertEqual("legacy_task", caught.exception.code)
+        self.assertFalse(self.mutations())
+
+    def test_link_issue_cli_token_binds_plan_and_rechecks_permission_and_drift(self):
+        blank = open_issue()
+        self.check(board_result(), cards(blank))
+        self.request.side_effect = [board_result(), cards(blank)]
+        output = io.StringIO()
+        argv = ["pm", "portfolio-link-issue", "7", "PLAN-1", "--item-id", "A", "--issue-url", ISSUE_URL,
+                "--state", "in_progress", "--next-step", "Check fixture", "--json"]
+        with patch.object(sys, "argv", argv), redirect_stdout(output):
+            legacy.main()
+        token = json.loads(output.getvalue())["review_token"]
+        self.request.side_effect = [board_result(), cards(blank)]
+        with self.assertRaises(TaskError):
+            portfolio.link_issue(*LINK[:-1], "Changed", apply=token)
+        closed = open_issue()
+        closed["content"].update(state="CLOSED", stateReason="COMPLETED")
+        for final in (cards(closed), cards(open_issue(1)), cards(blank, public=True),
+                      cards(blank, viewerCanUpdate=False), cards(blank, card("PLAN-1", identifier="B"))):
+            self.request.side_effect = [board_result(), cards(blank), board_result(), item_page(blank),
+                                        board_result(), final]
+            with self.assertRaises((TaskError, ConfigurationError)):
+                portfolio.link_issue(*LINK, apply=token)
+        store = portfolio.TaskStore()
+        store.set_modes(destination="pilot", sync_mode="paused")
+        with self.assertRaises(TaskError) as caught:
+            portfolio.link_issue(*LINK, apply=token)
+        self.assertEqual("paused", caught.exception.code)
+        self.assertFalse(self.mutations())
+
+    def test_link_issue_uncertainty_requires_exact_recovery_without_resending(self):
+        self.check(board_result(), cards(open_issue()))
+        self.link_send(0)
+        with self.assertRaises(MutationUncertain):
+            self.link_send(1, uncertain=True)
+        with self.assertRaises(MutationUncertain):
+            portfolio.update(7, "PLAN-1", None, None, recover=True)
+        with self.assertRaises(MutationUncertain):
+            portfolio.link_issue(*LINK)
+        self.request.side_effect = [board_result(), cards(open_issue(1)), board_result(), cards(open_issue(2))]
+        with self.assertRaises(MutationUncertain):
+            portfolio.link_issue(*LINK, recover=True)
+        self.assertEqual("recovered", portfolio.link_issue(*LINK, recover=True)["status"])
+        self.assertEqual("next_step", self.link_send(2)["field"])
+        with self.assertRaises(MutationUncertain):
+            self.link_send(3, uncertain=True)
+        self.request.side_effect = [board_result(), cards(open_issue(4))] * 2
+        portfolio.reconcile()
+        self.assertEqual("recovered", portfolio.link_issue(*LINK, recover=True)["status"])
+        self.assertEqual(4, len(self.mutations()))
 
     def test_one_reviewed_field_only_and_no_token_replay(self):
         token = self.preview()
