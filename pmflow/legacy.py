@@ -1151,6 +1151,19 @@ def main():
     p_update.add_argument("--json", dest="json_output", action="store_true")
     p_update.set_defaults(func=run_portfolio)
 
+    p_link = subparsers.add_parser("portfolio-link-issue", help="Adopt an existing blank issue card one field at a time")
+    p_link.add_argument("number", type=int, help="Personal GitHub Project number")
+    p_link.add_argument("key", help="New portfolio key")
+    p_link.add_argument("--item-id", required=True)
+    p_link.add_argument("--issue-url", required=True)
+    p_link.add_argument("--state", required=True, choices=("pending", "in_progress"))
+    p_link.add_argument("--next-step", required=True)
+    link_mode = p_link.add_mutually_exclusive_group()
+    link_mode.add_argument("--apply", metavar="TOKEN", help="Send only the previously reviewed field")
+    link_mode.add_argument("--recover", action="store_true", help="Check an uncertain field without sending")
+    p_link.add_argument("--json", dest="json_output", action="store_true")
+    p_link.set_defaults(func=run_portfolio)
+
     args = parser.parse_args()
     if args.command == "session-end" and args.abandoned and (
         args.summary is not None or args.commits is not None or args.todos is not None

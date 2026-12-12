@@ -147,6 +147,39 @@ Only the pinned owner's repositories qualify. The scan never creates cards, chan
 GitHub fields or enqueues local task updates. Keep the task dispatcher enabled for
 publishing approved local changes to its configured pilot board.
 
+## Adopt an existing issue card
+
+Run `pm-scaffold.py portfolio --json` first. Find the item ID of an open issue
+from the pinned owner's repository on an enrolled private board. All PM fields
+must be empty and the card must have no prior binding. Choose a unique key
+outside the `PM-N` range. Archived duplicates, keys bound to missing cards,
+existing local tasks for the issue and a paused dispatcher block adoption.
+
+```sh
+pm-scaffold.py portfolio-link-issue 2 PLAN-1 --item-id PVTI_example \
+  --issue-url https://github.com/example/repo/issues/8 \
+  --state pending --next-step "Review the fixture" --json
+```
+
+Choose `pending` or `in_progress`. Review the proposed card, field and value,
+then repeat the same command with `--apply TOKEN` using its `review_token`.
+Each token sends one field. Repeat the preview and apply pair for the key,
+state, next step and finally `Confirmada`. Each step checks the previous
+fields on GitHub. The command leaves the issue body and native Status alone
+and never creates a card.
+
+After the first send, finish this link before other portfolio writes.
+Upgrade all clients before sending. During an active link, clients predating
+`portfolio-link-issue` see a locked write. Do not use them to send or recover.
+If an older scan drops the board signature, run `portfolio --json` again
+with the updated client before resuming.
+To resume, preview again with the same arguments. Keep `portfolio-write.json`.
+If a write is uncertain, wait for it to settle and repeat the original command
+with `--recover` in place of `--apply TOKEN`. Recovery only reads GitHub and
+requires an exact match. If the card differs, stop and investigate without
+resending. After publication, scan again and review the changes before
+acknowledging the new baseline.
+
 ## Review a single portfolio change
 
 Use `portfolio-update` only for an adopted, confirmed card with a unique non-pilot
