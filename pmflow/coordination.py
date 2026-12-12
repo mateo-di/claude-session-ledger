@@ -16,7 +16,7 @@ from pmflow.task_store import Execution, TaskError, TaskStore, _title_key
 
 KINDS = {
     "start": {"ref", "task", "title", "next_step", "project", "distinct_from", "distinct_reason"},
-    "resume": {"ref", "task"},
+    "resume": {"ref", "task", "project"},
     "delegate": {"task", "child"},
     "progress": {"task", "next_step"},
     "block": {"task", "blocker", "unblock", "next_step"},
@@ -25,9 +25,10 @@ KINDS = {
 REQUIRED = {"delegate": {"child"}, "progress": {"next_step"}, "block": {"blocker", "unblock"}, "close": {"evidence"}}
 TEXT_FIELDS = ("title", "next_step", "distinct_reason", "blocker", "unblock", "evidence")
 SCHEMA = (
-    """CREATE TABLE IF NOT EXISTS task_objectives (
-        profile TEXT NOT NULL, reference TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id),
-        PRIMARY KEY (profile, reference)
+    # A stable reference names one task per destination, so projects on other boards can reuse it.
+    """CREATE TABLE IF NOT EXISTS task_references (
+        profile TEXT NOT NULL, destination TEXT NOT NULL, reference TEXT NOT NULL,
+        task_id TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY (profile, destination, reference)
     )""",
     """CREATE TABLE IF NOT EXISTS task_signals (
         profile TEXT NOT NULL, signal_id TEXT NOT NULL, digest TEXT NOT NULL, action TEXT NOT NULL,
@@ -36,12 +37,6 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS task_reviews (
         profile TEXT NOT NULL, destination TEXT NOT NULL, scope TEXT NOT NULL, objective TEXT NOT NULL,
         candidates TEXT NOT NULL, PRIMARY KEY (profile, destination, scope, objective)
-    )""",
-    # The task revision each delegated worker last saw, so its late events cannot overwrite newer status.
-    """CREATE TABLE IF NOT EXISTS task_origins (
-        profile TEXT NOT NULL, client TEXT NOT NULL, session_id TEXT NOT NULL, execution_id TEXT NOT NULL,
-        task_id TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
-        PRIMARY KEY (profile, client, session_id, execution_id)
     )""",
 )
 
@@ -89,23 +84,32 @@ def _replay(db: sqlite3.Connection, store: TaskStore, profile: str, signal: dict
     return result
 
 
-def _target(db: sqlite3.Connection, store: TaskStore, profile: str, execution: Execution, signal: dict) -> dict | None:
-    """The existing task a signal names: by key, issue, stable reference, or the execution's binding."""
+def _target(db: sqlite3.Connection, store: TaskStore, profile: str, execution: Execution, signal: dict,
+            destination: str | None) -> dict | None:
+    """The existing task a signal names: by key, issue, stable reference, or the execution's binding.
+
+    A reference matches on the destination of the signal's project, or on any destination when
+    the signal names no project, where a match on several destinations is ambiguous.
+    """
     if "task" in signal and signal["kind"] != "delegate":
         return store._locate(db, profile, signal["task"])
     if "issue_url" in signal:
         try:
-            return store._locate(db, profile, signal["issue_url"])
+            return store._locate(db, profile, signal["issue_url"], destination)
         except TaskError as error:
             if error.code != "task_not_found":
                 raise
             return None
     if "ref" in signal:
-        row = db.execute(
-            "SELECT t.* FROM task_objectives o JOIN tasks t ON t.id=o.task_id WHERE o.profile=? AND o.reference=?",
-            (profile, signal["ref"]),
-        ).fetchone()
-        return dict(row) if row else None
+        rows = db.execute(
+            """SELECT t.* FROM task_references r JOIN tasks t ON t.id=r.task_id WHERE r.profile=? AND r.reference=?
+               AND (? IS NULL OR r.destination=?) ORDER BY t.rowid""",
+            (profile, signal["ref"], destination, destination),
+        ).fetchall()
+        if len(rows) > 1:
+            raise TaskError("ambiguous_reference", "The reference names tasks on several destinations. Name the project.",
+                            [row["task_key"] for row in rows])
+        return dict(rows[0]) if rows else None
     if signal["kind"] == "start":
         return None
     row = store._bound(db, execution, profile)
@@ -139,11 +143,12 @@ def _objective(db: sqlite3.Connection, store: TaskStore, routed: TaskContext, ex
         store._bind(db, task, execution, routed.context_id)
         action = "reused" if signal["kind"] == "start" else "resumed"
     if "ref" in signal:
-        mapped = db.execute("SELECT task_id FROM task_objectives WHERE profile=? AND reference=?",
-                            (profile, signal["ref"])).fetchone()
+        mapped = db.execute("SELECT task_id FROM task_references WHERE profile=? AND destination=? AND reference=?",
+                            (profile, routed.destination, signal["ref"])).fetchone()
         if mapped and mapped[0] != task["id"]:
             raise TaskError("objective_conflict", "The stable reference already names another task.")
-        db.execute("INSERT OR IGNORE INTO task_objectives VALUES (?, ?, ?)", (profile, signal["ref"], task["id"]))
+        db.execute("INSERT OR IGNORE INTO task_references VALUES (?, ?, ?, ?)",
+                   (profile, routed.destination, signal["ref"], task["id"]))
     if objective:
         db.execute("DELETE FROM task_reviews WHERE profile=? AND destination=? AND scope=? AND objective=?",
                    (profile, routed.destination, routed.scope, objective))
@@ -168,19 +173,8 @@ def _record(db: sqlite3.Connection, store: TaskStore, routed: TaskContext, execu
             signal: dict, task: dict) -> dict:
     kind = signal["kind"]
     bound = store._bound(db, execution, routed.profile)
-    worker = None
-    if bound is not None and bound["frozen"]:
-        if bound["id"] != task["id"]:
-            raise TaskError("frozen_binding", "Worker task bindings are frozen at launch.")
-        worker = (routed.profile, execution.client, execution.session_id, execution.execution_id)
-        seen = db.execute("""SELECT revision FROM task_origins WHERE profile=? AND client=? AND session_id=?
-                             AND execution_id=?""", worker).fetchone()
-        # Every revision is queued with its snapshot, so the outbox holds the task's status history.
-        if seen and db.execute(
-            "SELECT COUNT(DISTINCT json_extract(payload, '$.state')) FROM task_outbox WHERE task_id=? AND revision>=?",
-            (task["id"], seen[0]),
-        ).fetchone()[0] > 1:
-            raise TaskError("stale_signal", "The task changed status after this worker last saw it.")
+    if bound is not None and bound["frozen"] and bound["id"] != task["id"]:
+        raise TaskError("frozen_binding", "Worker task bindings are frozen at launch.")
     if task["state"] == "done":
         if kind != "close":
             raise TaskError("invalid_transition", "Reopen a done task explicitly before recording more work.")
@@ -198,10 +192,7 @@ def _record(db: sqlite3.Connection, store: TaskStore, routed: TaskContext, execu
     else:
         changes = {"state": "done", "evidence": signal["evidence"]}
     new = store._update(db, task["id"], changes=changes, progress=kind == "progress", origin=routed.origin,
-                        **routed.store_args())
-    if worker:
-        db.execute("""UPDATE task_origins SET revision=? WHERE profile=? AND client=? AND session_id=?
-                      AND execution_id=?""", (new["revision"], *worker))
+                        actor=execution, **routed.store_args())
     return {"action": "updated" if new["revision"] != task["revision"] else "unchanged", "task": new}
 
 
@@ -222,14 +213,19 @@ def apply(
          execution.client, execution.session_id, execution.execution_id],
         ensure_ascii=False, sort_keys=True,
     ).encode()).hexdigest()
+    # Routing can run Git, so it happens outside the write lock and is confirmed below.
+    named = None
+    if "project" in signal and "task" not in signal:
+        project = _project(signal["project"], context, policy)
+        named = _route(policy, context, project, targets)
+    destination = named.destination if named else None
     for _ in range(3):
         with store.transaction(write=True) as db:
             for statement in SCHEMA:
                 db.execute(statement)
             replay = _replay(db, store, context.profile, signal, digest)
-            target = replay["task"] if replay else _target(db, store, context.profile, execution, signal)
-        # Routing can run Git, so it happens outside the write lock and is confirmed below. A replay
-        # passes the same route and scope checks before it returns any task data.
+            target = replay["task"] if replay else _target(db, store, context.profile, execution, signal, destination)
+        # A replay passes the same route and scope checks before it returns any task data.
         if target is not None:
             project = target["project"]
             routed = _route(policy, context, project, targets)
@@ -237,8 +233,9 @@ def apply(
                 raise TaskError("route_changed", "The task's project now routes to another destination.")
             store._check_scope(target, routed.scope)
         elif signal["kind"] == "start":
-            project = _project(signal.get("project"), context, policy)
-            routed = _route(policy, context, project, targets)
+            if named is None:
+                project = _project(None, context, policy)
+            routed = named or _route(policy, context, project, targets)
         elif signal.keys() & {"ref", "issue_url"}:
             raise TaskError("task_not_found", "No task matches that reference.")
         else:
@@ -248,21 +245,16 @@ def apply(
         with store.transaction(write=True) as db:
             if _replay(db, store, context.profile, signal, digest):
                 continue  # The same signal was applied meanwhile; check it like any replay.
-            current = _target(db, store, context.profile, execution, signal)
+            current = _target(db, store, context.profile, execution, signal, destination)
             if (current or {}).get("id") != (target or {}).get("id"):
                 continue  # Another coordinator settled the objective meanwhile.
             if current is not None:
                 current = store._task(db, routed.profile, routed.destination, current["id"])
             if signal["kind"] == "delegate":
                 child = Execution(execution.client, execution.session_id, signal["child"])
-                task = store._inherit(db, child, execution, expected_reference=signal.get("task"),
-                                      **routed.store_args())
-                db.execute("""INSERT INTO task_origins VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(profile,client,
-                              session_id,execution_id) DO UPDATE SET task_id=excluded.task_id,
-                              revision=excluded.revision""",
-                           (routed.profile, child.client, child.session_id, child.execution_id, task["id"],
-                            task["revision"]))
-                result = {"action": "delegated", "child": signal["child"], "task": task}
+                result = {"action": "delegated", "child": signal["child"], "task": store._inherit(
+                    db, child, execution, expected_reference=signal.get("task"), **routed.store_args(),
+                )}
             elif signal["kind"] in ("start", "resume"):
                 result = _objective(db, store, routed, execution, signal, current, project)
             else:

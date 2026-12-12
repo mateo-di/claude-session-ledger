@@ -1,3 +1,4 @@
+import argparse
 import dataclasses
 import json
 import os
@@ -5,8 +6,10 @@ import subprocess
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from pmflow import task_cli
@@ -18,7 +21,7 @@ PM = Path(__file__).resolve().parents[1] / "bin" / "pm"
 
 
 class RoutedPolicy:
-    """The provider contract: context() accepts the stored PM project and routes it to a destination."""
+    """The provider contract: each stored PM project routes to a configured destination and board."""
 
     def __init__(self, policy: TaskPolicy, routes: dict[str, str]) -> None:
         self._policy = policy
@@ -27,9 +30,31 @@ class RoutedPolicy:
     def __getattr__(self, name):
         return getattr(self._policy, name)
 
+    @property
+    def tracking_destinations(self):
+        return {destination: self.tracking_destination(destination) for destination in self.routes.values()}
+
+    def tracking_destination(self, destination):
+        return SimpleNamespace(id=destination, board_url=f"https://github.com/users/example/projects/{destination}")
+
+    def destination_for(self, project):
+        return self.routes.get(project, self._policy.destination)
+
     def context(self, cwd, *, category=None, targets=(), project=None):
         context = self._policy.context(cwd, category=category, targets=targets)
-        return dataclasses.replace(context, destination=self.routes.get(project or category, context.destination))
+        return dataclasses.replace(context, destination=self.destination_for(project or category))
+
+
+class LegacyPolicy:
+    """A policy from before project routes, with one destination for every task."""
+
+    def __init__(self, policy: TaskPolicy) -> None:
+        self._policy = policy
+
+    def __getattr__(self, name):
+        if name in ("destination_for", "tracking_destination", "tracking_destinations"):
+            raise AttributeError(name)
+        return getattr(self._policy, name)
 
 
 class CoordinationTest(unittest.TestCase):
@@ -96,6 +121,21 @@ class CoordinationTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expect, result.stderr or result.stdout)
         return json.loads(result.stdout)
+
+    def run_routed(self, policy, *argv, sync=None):
+        """Run one task command in this process, under a policy the subprocess CLI cannot load."""
+        parser = argparse.ArgumentParser()
+        task_cli.register(parser.add_subparsers())
+        args = parser.parse_args(["task", *argv, "--category", "research"])
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(TaskPolicy, "load", return_value=policy))
+            stack.enter_context(patch.object(Path, "cwd", return_value=self.personal))
+            stack.enter_context(patch.dict(os.environ, {
+                "PM_FLOW_DATA": self.env["PM_FLOW_DATA"], "PM_PROJECTS_ROOTS": str(self.projects),
+            }))
+            if sync is not None:
+                stack.enter_context(patch("pmflow.task_sync.TaskSync", sync))
+            return task_cli._run(args)
 
     def coordinate(self, signal, *, client="claude", session="coordinator", execution=None, **options):
         identity = ["--client", client, "--session", session, *(["--execution", execution] if execution else [])]
@@ -198,8 +238,8 @@ class CoordinationTest(unittest.TestCase):
         policy = RoutedPolicy(self.policy, {"alpha": "alpha-board"})
         context = policy.context(self.repo)
         start = self.signal("start", ref="goal", title="Alfa", next_step="Medir", project="alpha")
-        with patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(self.projects)}):
-            first = self.apply(start, policy=policy, context=context)
+        self.enterContext(patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(self.projects)}))
+        first = self.apply(start, policy=policy, context=context)
         self.assertEqual(self.apply(start, policy=policy, context=context)["task"], first["task"])
         with self.assertRaises(TaskError) as elsewhere:
             self.apply(start, policy=policy, context=policy.context(self.personal, category="research"))
@@ -209,43 +249,68 @@ class CoordinationTest(unittest.TestCase):
             self.apply(start, policy=policy, context=context)
         self.assertEqual((moved.exception.code, moved.exception.details), ("route_changed", None))
 
-    def test_stale_worker_events_cannot_overwrite_a_newer_status(self):
+    def test_stale_worker_events_cannot_overwrite_a_newer_change(self):
         self.apply(self.signal("start", ref="goal", title="Depurar la carga", next_step="Reproducir"))
         worker = Execution("claude", "coordinator", "worker")
         self.assertEqual(self.apply(self.signal("delegate", child="worker"))["task"]["revision"], 1)
-        self.apply(self.signal("block", blocker="Falta la base", unblock="Base disponible"))
+        self.assertEqual(self.apply(self.signal("progress", next_step="Medir"), worker)["task"]["revision"], 2)
+        self.apply(self.signal("progress", next_step="Revisar la medición"))
 
-        def stale(signal):
+        def stale(signal, execution=worker, code="stale_signal"):
             with self.assertRaises(TaskError) as error:
-                self.apply(signal, worker)
-            self.assertEqual(error.exception.code, "stale_signal")
+                self.apply(signal, execution)
+            self.assertEqual(error.exception.code, code)
 
-        stale(self.signal("progress", next_step="Seguir con la carga"))
-        task = self.store.get("personal", "fixture-board", "PM-1")
-        self.assertEqual((task["revision"], task["state"]), (2, "blocked"))
-        self.apply(self.signal("progress", next_step="Reintentar la carga"))
+        # The coordinator's newer step has the same state, and the worker's older one cannot replace it.
         stale(self.signal("progress", next_step="Seguir con la carga"))
         self.apply(self.signal("delegate", child="worker"))
-        for signal, state in ((self.signal("progress", next_step="Medir"), "in_progress"),
-                              (self.signal("block", blocker="Cuota agotada", unblock="Cuota renovada"), "blocked"),
-                              (self.signal("progress", next_step="Medir otra vez"), "in_progress")):
-            self.assertEqual(self.apply(signal, worker)["task"]["state"], state)
+        stale(self.signal("progress", next_step="Seguir con la carga"))
+        self.apply(self.signal("block", blocker="Falta la base", unblock="Base disponible"))
+        stale(self.signal("progress", next_step="Seguir con la carga"))
+        task = self.store.get("personal", "fixture-board", "PM-1")
+        self.assertEqual((task["revision"], task["state"], task["next_step"]), (4, "blocked", "Revisar la medición"))
 
+        fresh = Execution("claude", "coordinator", "fresh")
+        self.apply(self.signal("delegate", child="fresh"))
+        self.assertEqual(self.apply(self.signal("progress", next_step="Medir otra vez"), fresh)["task"]["state"],
+                         "in_progress")
         closed = self.apply(self.signal("close", evidence="Carga verificada"))
-        self.assertEqual((closed["task"]["state"], closed["task"]["revision"]), ("done", 7))
-        stale(self.signal("close", evidence="Otra evidencia"))
+        self.assertEqual((closed["task"]["state"], closed["task"]["revision"]), ("done", 6))
         again = self.apply(self.signal("close", evidence="Carga verificada"))
-        self.assertEqual((again["action"], again["task"]["revision"]), ("unchanged", 7))
-        with self.assertRaises(TaskError) as reclose:
-            self.apply(self.signal("close", evidence="Otra evidencia"))
-        self.assertEqual(reclose.exception.code, "invalid_transition")
+        self.assertEqual((again["action"], again["task"]["revision"]), ("unchanged", 6))
+        for execution in (self.coordinator, worker, fresh):
+            stale(self.signal("close", evidence="Otra evidencia"), execution, "invalid_transition")
         self.assertEqual(self.store.get("personal", "fixture-board", "PM-1")["evidence"], "Carga verificada")
+
+    def test_a_natively_launched_worker_cannot_update_after_the_parent_blocks(self):
+        self.coordinate(self.signal("start", ref="goal", title="Depurar la carga", next_step="Reproducir"))
+        worker = Execution("claude", "coordinator", "native")
+        self.store.inherit(worker, self.coordinator, **self.context.store_args())
+        identity = ("--client", "claude", "--session", "coordinator")
+        self.cli("update", "PM-1", "--state", "blocked", "--blocker", "Falta la base", "--unblock",
+                 "Base disponible", *identity)
+        # A duplicate launch event after the block does not refresh what the worker saw.
+        self.store.inherit(worker, self.coordinator, **self.context.store_args())
+        late = self.cli("update", "PM-1", "--next-step", "Seguir con la carga", "--progress", *identity,
+                        "--execution", "native", expect=1)
+        self.assertEqual(late["error"]["code"], "stale_signal")
+        task = self.cli("status", "PM-1")["task"]
+        self.assertEqual((task["revision"], task["state"], task["next_step"]), (2, "blocked", "Reproducir"))
+
+        launched = Execution("claude", "coordinator", "launched")
+        self.store.inherit(launched, self.coordinator, **self.context.store_args())
+        for next_step, revision in (("Pedir la base", 3), ("Cargar la base", 4)):
+            own = self.cli("update", "PM-1", "--next-step", next_step, *identity, "--execution", "launched")
+            self.assertEqual(own["task"]["revision"], revision)
+        self.cli("update", "PM-1", "--next-step", "Verificar la carga", *identity)
+        stale = self.cli("update", "PM-1", "--next-step", "Repetir", *identity, "--execution", "launched", expect=1)
+        self.assertEqual(stale["error"]["code"], "stale_signal")
 
     def test_interrupted_signal_leaves_no_partial_state(self):
         start = self.signal("start", ref="goal", title="Preparar la entrega", next_step="Revisar el plan")
         with patch.object(TaskStore, "_bind", side_effect=RuntimeError("interrupted")), self.assertRaises(RuntimeError):
             self.apply(start)
-        for table in ("tasks", "task_outbox", "task_bindings", "task_objectives", "task_signals"):
+        for table in ("tasks", "task_outbox", "task_bindings", "task_references", "task_signals"):
             self.assertEqual(self.count(table), 0, table)
         retried = self.apply(start)
         self.assertEqual((retried["action"], retried["task"]["task_key"]), ("captured", "PM-1"))
@@ -367,7 +432,7 @@ class CoordinationTest(unittest.TestCase):
         single = self.apply(self.signal("start", ref="goal-single", title="Única", next_step="Medir"),
                             Execution("codex", "single", "single"))["task"]
         self.assertEqual(single["destination"], "fixture-board")
-        kept = task_cli._existing(self.store, self.policy, self.context, reference=single["task_key"])
+        kept = task_cli._existing(self.store, LegacyPolicy(self.policy), self.context, reference=single["task_key"])
         self.assertEqual((kept.destination, kept.scope), ("fixture-board", self.context.scope))
 
         policy.routes["alpha"] = "moved-board"
@@ -378,16 +443,67 @@ class CoordinationTest(unittest.TestCase):
                 check()
             self.assertEqual(moved.exception.code, "route_changed")
 
-    def test_cli_drains_every_configured_destination_when_synchronization_supports_it(self):
-        class Single:
-            def sync(self, profile, destination, *, automatic=False):
-                return {"profile": profile, "destination": destination, "automatic": automatic}
+    def test_a_stable_reference_names_one_task_per_destination(self):
+        policy = RoutedPolicy(self.policy, {"alpha": "alpha-board", "beta": "beta-board"})
+        context = policy.context(self.repo)
+        other = Execution("codex", "other", "other")
 
-        class Routed:
+        def apply(kind, execution=None, **fields):
+            return self.apply(self.signal(kind, ref="release", **fields), execution, policy=policy, context=context)
+
+        release = {"title": "Publicar la versión", "next_step": "Etiquetar"}
+        with patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(self.projects)}):
+            alpha = apply("start", project="alpha", **release)
+            beta = apply("start", project="beta", **release)
+            self.assertEqual((alpha["action"], alpha["task"]["task_key"], alpha["task"]["destination"]),
+                             ("captured", "PM-1", "alpha-board"))
+            self.assertEqual((beta["action"], beta["previous"], beta["task"]["task_key"], beta["task"]["destination"]),
+                             ("switched", "PM-1", "PM-2", "beta-board"))
+            self.assertEqual(apply("start", other, project="alpha", **release)["task"]["task_key"], "PM-1")
+            for kind, fields in (("resume", {}), ("start", release)):
+                with self.subTest(kind=kind), self.assertRaises(TaskError) as ambiguous:
+                    apply(kind, other, **fields)
+                self.assertEqual((ambiguous.exception.code, ambiguous.exception.details),
+                                 ("ambiguous_reference", ["PM-1", "PM-2"]))
+            resumed = apply("resume", other, project="beta")
+            self.assertEqual((resumed["action"], resumed["task"]["task_key"]), ("switched", "PM-2"))
+        self.assertEqual(self.count("tasks"), 2)
+
+    def test_cli_follows_the_route_of_each_project(self):
+        policy = RoutedPolicy(self.policy, {"alpha": "alpha-board", "beta": "beta-board"})
+        context = policy.context(self.personal, category="research")
+        with patch.dict(os.environ, {"PM_PROJECTS_ROOTS": str(self.projects)}):
+            for name, execution in (("alpha", None), ("beta", Execution("codex", "other", "other"))):
+                self.apply(self.signal("start", title=f"Publicar {name}", next_step="Etiquetar", project=name),
+                           execution, policy=policy, context=context)
+        opened = self.run_routed(policy, "open", "PM-2")
+        self.assertEqual((opened["url"], opened["kind"]), ("https://github.com/users/example/projects/beta-board", "board"))
+        for name, key in (("alpha", "PM-1"), ("beta", "PM-2")):
+            found = self.run_routed(policy, "find", "Publicar", "--project", name)["tasks"]
+            self.assertEqual([task["task_key"] for task in found], [key])
+
+        class Sync:
+            def __init__(self, store):
+                pass
+
+            def queue(self, profile, destination):
+                return [{"destination": destination}]
+
+        self.run_routed(policy, "mode", "--sync-mode", "manual")
+        self.assertEqual(self.store.modes("fixture-board")["sync_mode"], "manual")
+        queued = self.run_routed(policy, "queue", sync=Sync)
+        self.assertEqual(queued, {"sync_mode": "manual", "operations": [
+            {"destination": "fixture-board"}, {"destination": "alpha-board"}, {"destination": "beta-board"},
+        ]})
+        self.assertEqual(self.run_routed(LegacyPolicy(self.policy), "queue", sync=Sync)["operations"],
+                         [{"destination": "fixture-board"}])
+
+    def test_cli_drains_every_configured_destination_when_the_policy_routes_projects(self):
+        class Sync:
             def sync(self, profile, destination=None, *, automatic=False):
                 return {"profile": profile, "destination": destination, "automatic": automatic}
 
-        self.assertEqual(task_cli._drain(Single(), self.context, True),
+        self.assertEqual(task_cli._drain(Sync(), LegacyPolicy(self.policy), self.context, True),
                          {"profile": "personal", "destination": "fixture-board", "automatic": True})
-        self.assertEqual(task_cli._drain(Routed(), self.context, False),
+        self.assertEqual(task_cli._drain(Sync(), RoutedPolicy(self.policy, {}), self.context, False),
                          {"profile": "personal", "destination": None, "automatic": False})
