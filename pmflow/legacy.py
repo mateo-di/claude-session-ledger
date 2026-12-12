@@ -1123,6 +1123,12 @@ def main():
     from pmflow import commands
     commands.register(subparsers)
 
+    from pmflow import portfolio
+    p_portfolio = subparsers.add_parser("portfolio", help="Reconcile configured personal boards without remote writes")
+    p_portfolio.add_argument("--json", dest="json_output", action="store_true")
+    p_portfolio.add_argument("--dry-run", action="store_true", help="Leave the local portfolio snapshot unchanged")
+    p_portfolio.set_defaults(func=portfolio.dispatch)
+
     args = parser.parse_args()
     if args.command == "session-end" and args.abandoned and (
         args.summary is not None or args.commits is not None or args.todos is not None
