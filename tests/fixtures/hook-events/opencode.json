@@ -1,0 +1,658 @@
+[
+  {
+    "client": "opencode",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "cwd": "/workspace",
+      "parent_unknown": false,
+      "hook_event_name": "UserPromptSubmit",
+      "native": {
+        "hook": "<redacted 7 chars>",
+        "event": {
+          "sessionID": "id-1",
+          "model": {"id": "id-2", "providerID": "id-3"},
+          "system": [
+            {"type": "text", "text": "<redacted 1808 chars>"},
+            {"type": "text", "text": "<redacted 72 chars>"},
+            {
+              "type": "text",
+              "text": "<redacted 4651 chars>",
+              "metadata": {
+                "experimental": {
+                  "instructions": [
+                    {"key": "<redacted 13 chars>", "text": "<redacted 2897 chars>"},
+                    {"key": "<redacted 19 chars>", "text": "<redacted 1254 chars>"},
+                    {"key": "<redacted 9 chars>", "text": "<redacted 29 chars>"},
+                    {"key": "<redacted 16 chars>", "text": "<redacted 465 chars>"}
+                  ]
+                }
+              }
+            },
+            {"type": "text", "text": "<redacted 238 chars>"}
+          ],
+          "messages": [
+            {
+              "id": "id-4",
+              "role": "<redacted 4 chars>",
+              "content": [{"type": "text", "text": "<redacted 55 chars>"}]
+            }
+          ],
+          "options": {"maxTokens": 4000},
+          "agent": "<redacted 5 chars>",
+          "tools": {
+            "edit": {
+              "description": "<redacted 950 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 12 chars>"},
+                  "oldString": {"type": "<redacted 6 chars>", "description": "<redacted 30 chars>"},
+                  "newString": {"type": "<redacted 6 chars>", "description": "<redacted 59 chars>"},
+                  "replaceAll": {"type": "<redacted 7 chars>", "description": "<redacted 115 chars>"}
+                },
+                "required": ["<redacted 4 chars>", "<redacted 9 chars>", "<redacted 9 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "glob": {
+              "description": "<redacted 77 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "pattern": {"type": "<redacted 6 chars>", "description": "<redacted 35 chars>"},
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 63 chars>"},
+                  "hidden": {"type": "<redacted 7 chars>", "description": "<redacted 54 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "exclusiveMinimum": 0,
+                    "description": "<redacted 57 chars>"
+                  }
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "grep": {
+              "description": "<redacted 255 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "pattern": {
+                    "type": "<redacted 6 chars>",
+                    "minLength": 1,
+                    "description": "<redacted 61 chars>"
+                  },
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 71 chars>"},
+                  "include": {"type": "<redacted 6 chars>", "description": "<redacted 66 chars>"},
+                  "literal": {"type": "<redacted 7 chars>", "description": "<redacted 79 chars>"},
+                  "caseSensitive": {"type": "<redacted 7 chars>", "description": "<redacted 44 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "exclusiveMinimum": 0,
+                    "description": "<redacted 57 chars>"
+                  }
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "question": {
+              "description": "<redacted 596 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "questions": {
+                    "type": "<redacted 5 chars>",
+                    "items": {
+                      "type": "<redacted 6 chars>",
+                      "properties": {
+                        "question": {
+                          "type": "<redacted 6 chars>",
+                          "description": "<redacted 17 chars>"
+                        },
+                        "header": {
+                          "type": "<redacted 6 chars>",
+                          "description": "<redacted 31 chars>"
+                        },
+                        "options": {
+                          "type": "<redacted 5 chars>",
+                          "items": {
+                            "type": "<redacted 6 chars>",
+                            "properties": {
+                              "label": {
+                                "type": "<redacted 6 chars>",
+                                "description": "<redacted 33 chars>"
+                              },
+                              "description": {
+                                "type": "<redacted 6 chars>",
+                                "description": "<redacted 21 chars>"
+                              }
+                            },
+                            "required": ["<redacted 5 chars>", "<redacted 11 chars>"],
+                            "<redacted key 3>": false
+                          },
+                          "description": "<redacted 17 chars>"
+                        },
+                        "multiple": {"type": "<redacted 7 chars>"}
+                      },
+                      "required": ["<redacted 8 chars>", "<redacted 6 chars>", "<redacted 7 chars>"],
+                      "<redacted key 3>": false
+                    },
+                    "minItems": 1,
+                    "description": "<redacted 16 chars>"
+                  }
+                },
+                "required": ["<redacted 9 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "read": {
+              "description": "<redacted 436 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 25 chars>"},
+                  "offset": {"type": "<redacted 7 chars>", "description": "<redacted 59 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "minimum": 0,
+                    "description": "<redacted 89 chars>"
+                  }
+                },
+                "required": ["<redacted 4 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "shell": {
+              "description": "<redacted 600 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "command": {"type": "<redacted 6 chars>", "description": "<redacted 31 chars>"},
+                  "workdir": {"type": "<redacted 6 chars>", "description": "<redacted 188 chars>"},
+                  "timeout": {
+                    "type": "<redacted 7 chars>",
+                    "minimum": 0,
+                    "description": "<redacted 149 chars>"
+                  },
+                  "background": {"type": "<redacted 7 chars>", "description": "<redacted 254 chars>"}
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "skill": {
+              "description": "<redacted 220 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "id": {"type": "<redacted 6 chars>", "description": "<redacted 73 chars>"}
+                },
+                "required": ["<redacted 2 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "subagent": {
+              "description": "<redacted 1380 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "agent": {"type": "<redacted 6 chars>", "description": "<redacted 245 chars>"},
+                  "description": {"type": "<redacted 6 chars>", "description": "<redacted 58 chars>"},
+                  "prompt": {"type": "<redacted 6 chars>", "description": "<redacted 36 chars>"},
+                  "model": {"type": "<redacted 6 chars>", "description": "<redacted 352 chars>"},
+                  "sessionID": {
+                    "type": "<redacted 6 chars>",
+                    "pattern": "<redacted 4 chars>",
+                    "description": "<redacted 87 chars>"
+                  }
+                },
+                "required": ["<redacted 5 chars>", "<redacted 11 chars>", "<redacted 6 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "webfetch": {
+              "description": "<redacted 287 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "url": {"type": "<redacted 6 chars>", "description": "<redacted 43 chars>"},
+                  "format": {
+                    "type": "<redacted 6 chars>",
+                    "enum": ["<redacted 4 chars>", "<redacted 8 chars>", "<redacted 4 chars>"],
+                    "description": "<redacted 58 chars>"
+                  },
+                  "timeout": {
+                    "type": "<redacted 6 chars>",
+                    "exclusiveMinimum": 0,
+                    "maximum": 120,
+                    "description": "<redacted 42 chars>"
+                  }
+                },
+                "required": ["<redacted 3 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "websearch": {
+              "description": "<redacted 216 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "query": {"type": "<redacted 6 chars>", "description": "<redacted 15 chars>"}
+                },
+                "required": ["<redacted 5 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "write": {
+              "description": "<redacted 232 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 28 chars>"},
+                  "content": {"type": "<redacted 6 chars>", "description": "<redacted 28 chars>"}
+                },
+                "required": ["<redacted 4 chars>", "<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "execute": {
+              "description": "<redacted 1025 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {"code": {"type": "<redacted 6 chars>"}},
+                "required": ["<redacted 4 chars>"],
+                "<redacted key 3>": false
+              }
+            }
+          }
+        },
+        "session": {
+          "id": "id-1",
+          "projectID": "id-5",
+          "cost": 0,
+          "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+          "time": {"created": 1000, "updated": 7698, "busy": 7893},
+          "title": "<redacted 14 chars>",
+          "location": {"directory": "/workspace"}
+        }
+      }
+    }
+  },
+  {
+    "client": "opencode",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "cwd": "/workspace",
+      "parent_unknown": false,
+      "hook_event_name": "PreToolUse",
+      "tool_name": "write",
+      "tool_input": {"path": "/workspace/sample.txt", "content": "<redacted 17 chars>"},
+      "native": {
+        "hook": "<redacted 14 chars>",
+        "event": {
+          "tool": "write",
+          "info": {
+            "name": "write",
+            "options": {"codemode": false, "permission": "<redacted 4 chars>"},
+            "description": "<redacted 232 chars>",
+            "id": "id-6"
+          },
+          "codemode": false,
+          "sessionID": "id-1",
+          "agent": "<redacted 5 chars>",
+          "messageID": "id-7",
+          "id": "id-8",
+          "input": {"path": "/workspace/sample.txt", "content": "<redacted 17 chars>"}
+        },
+        "session": {
+          "id": "id-1",
+          "projectID": "id-5",
+          "cost": 0,
+          "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+          "time": {"created": 1000, "updated": 9304, "busy": 7893},
+          "title": "<redacted 14 chars>",
+          "location": {"directory": "/workspace"}
+        }
+      }
+    }
+  },
+  {
+    "client": "opencode",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "cwd": "/workspace",
+      "parent_unknown": false,
+      "hook_event_name": "UserPromptSubmit",
+      "native": {
+        "hook": "<redacted 7 chars>",
+        "event": {
+          "sessionID": "id-1",
+          "model": {"id": "id-2", "providerID": "id-3"},
+          "system": [
+            {"type": "text", "text": "<redacted 1808 chars>"},
+            {"type": "text", "text": "<redacted 72 chars>"},
+            {
+              "type": "text",
+              "text": "<redacted 4651 chars>",
+              "metadata": {
+                "experimental": {
+                  "instructions": [
+                    {"key": "<redacted 13 chars>", "text": "<redacted 2897 chars>"},
+                    {"key": "<redacted 19 chars>", "text": "<redacted 1254 chars>"},
+                    {"key": "<redacted 9 chars>", "text": "<redacted 29 chars>"},
+                    {"key": "<redacted 16 chars>", "text": "<redacted 465 chars>"}
+                  ]
+                }
+              }
+            },
+            {"type": "text", "text": "<redacted 238 chars>"}
+          ],
+          "messages": [
+            {
+              "id": "id-4",
+              "role": "<redacted 4 chars>",
+              "content": [{"type": "text", "text": "<redacted 55 chars>"}]
+            },
+            {
+              "id": "id-7",
+              "role": "<redacted 9 chars>",
+              "content": [
+                {
+                  "type": "tool-call",
+                  "id": "id-8",
+                  "name": "write",
+                  "input": {"path": "/workspace/sample.txt", "content": "<redacted 17 chars>"},
+                  "providerExecuted": false
+                }
+              ]
+            },
+            {
+              "role": "<redacted 4 chars>",
+              "content": [
+                {
+                  "type": "tool-result",
+                  "id": "id-8",
+                  "name": "write",
+                  "result": {"type": "<redacted 4 chars>", "value": "<redacted 36 chars>"},
+                  "providerExecuted": false
+                }
+              ]
+            }
+          ],
+          "options": {"maxTokens": 4000},
+          "agent": "<redacted 5 chars>",
+          "tools": {
+            "edit": {
+              "description": "<redacted 950 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 12 chars>"},
+                  "oldString": {"type": "<redacted 6 chars>", "description": "<redacted 30 chars>"},
+                  "newString": {"type": "<redacted 6 chars>", "description": "<redacted 59 chars>"},
+                  "replaceAll": {"type": "<redacted 7 chars>", "description": "<redacted 115 chars>"}
+                },
+                "required": ["<redacted 4 chars>", "<redacted 9 chars>", "<redacted 9 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "glob": {
+              "description": "<redacted 77 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "pattern": {"type": "<redacted 6 chars>", "description": "<redacted 35 chars>"},
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 63 chars>"},
+                  "hidden": {"type": "<redacted 7 chars>", "description": "<redacted 54 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "exclusiveMinimum": 0,
+                    "description": "<redacted 57 chars>"
+                  }
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "grep": {
+              "description": "<redacted 255 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "pattern": {
+                    "type": "<redacted 6 chars>",
+                    "minLength": 1,
+                    "description": "<redacted 61 chars>"
+                  },
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 71 chars>"},
+                  "include": {"type": "<redacted 6 chars>", "description": "<redacted 66 chars>"},
+                  "literal": {"type": "<redacted 7 chars>", "description": "<redacted 79 chars>"},
+                  "caseSensitive": {"type": "<redacted 7 chars>", "description": "<redacted 44 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "exclusiveMinimum": 0,
+                    "description": "<redacted 57 chars>"
+                  }
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "question": {
+              "description": "<redacted 596 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "questions": {
+                    "type": "<redacted 5 chars>",
+                    "items": {
+                      "type": "<redacted 6 chars>",
+                      "properties": {
+                        "question": {
+                          "type": "<redacted 6 chars>",
+                          "description": "<redacted 17 chars>"
+                        },
+                        "header": {
+                          "type": "<redacted 6 chars>",
+                          "description": "<redacted 31 chars>"
+                        },
+                        "options": {
+                          "type": "<redacted 5 chars>",
+                          "items": {
+                            "type": "<redacted 6 chars>",
+                            "properties": {
+                              "label": {
+                                "type": "<redacted 6 chars>",
+                                "description": "<redacted 33 chars>"
+                              },
+                              "description": {
+                                "type": "<redacted 6 chars>",
+                                "description": "<redacted 21 chars>"
+                              }
+                            },
+                            "required": ["<redacted 5 chars>", "<redacted 11 chars>"],
+                            "<redacted key 3>": false
+                          },
+                          "description": "<redacted 17 chars>"
+                        },
+                        "multiple": {"type": "<redacted 7 chars>"}
+                      },
+                      "required": ["<redacted 8 chars>", "<redacted 6 chars>", "<redacted 7 chars>"],
+                      "<redacted key 3>": false
+                    },
+                    "minItems": 1,
+                    "description": "<redacted 16 chars>"
+                  }
+                },
+                "required": ["<redacted 9 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "read": {
+              "description": "<redacted 436 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 25 chars>"},
+                  "offset": {"type": "<redacted 7 chars>", "description": "<redacted 59 chars>"},
+                  "limit": {
+                    "type": "<redacted 7 chars>",
+                    "minimum": 0,
+                    "description": "<redacted 89 chars>"
+                  }
+                },
+                "required": ["<redacted 4 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "shell": {
+              "description": "<redacted 600 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "command": {"type": "<redacted 6 chars>", "description": "<redacted 31 chars>"},
+                  "workdir": {"type": "<redacted 6 chars>", "description": "<redacted 188 chars>"},
+                  "timeout": {
+                    "type": "<redacted 7 chars>",
+                    "minimum": 0,
+                    "description": "<redacted 149 chars>"
+                  },
+                  "background": {"type": "<redacted 7 chars>", "description": "<redacted 254 chars>"}
+                },
+                "required": ["<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "skill": {
+              "description": "<redacted 220 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "id": {"type": "<redacted 6 chars>", "description": "<redacted 73 chars>"}
+                },
+                "required": ["<redacted 2 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "subagent": {
+              "description": "<redacted 1380 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "agent": {"type": "<redacted 6 chars>", "description": "<redacted 245 chars>"},
+                  "description": {"type": "<redacted 6 chars>", "description": "<redacted 58 chars>"},
+                  "prompt": {"type": "<redacted 6 chars>", "description": "<redacted 36 chars>"},
+                  "model": {"type": "<redacted 6 chars>", "description": "<redacted 352 chars>"},
+                  "sessionID": {
+                    "type": "<redacted 6 chars>",
+                    "pattern": "<redacted 4 chars>",
+                    "description": "<redacted 87 chars>"
+                  }
+                },
+                "required": ["<redacted 5 chars>", "<redacted 11 chars>", "<redacted 6 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "webfetch": {
+              "description": "<redacted 287 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "url": {"type": "<redacted 6 chars>", "description": "<redacted 43 chars>"},
+                  "format": {
+                    "type": "<redacted 6 chars>",
+                    "enum": ["<redacted 4 chars>", "<redacted 8 chars>", "<redacted 4 chars>"],
+                    "description": "<redacted 58 chars>"
+                  },
+                  "timeout": {
+                    "type": "<redacted 6 chars>",
+                    "exclusiveMinimum": 0,
+                    "maximum": 120,
+                    "description": "<redacted 42 chars>"
+                  }
+                },
+                "required": ["<redacted 3 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "websearch": {
+              "description": "<redacted 216 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "query": {"type": "<redacted 6 chars>", "description": "<redacted 15 chars>"}
+                },
+                "required": ["<redacted 5 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "write": {
+              "description": "<redacted 232 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {
+                  "path": {"type": "<redacted 6 chars>", "description": "<redacted 28 chars>"},
+                  "content": {"type": "<redacted 6 chars>", "description": "<redacted 28 chars>"}
+                },
+                "required": ["<redacted 4 chars>", "<redacted 7 chars>"],
+                "<redacted key 3>": false
+              }
+            },
+            "execute": {
+              "description": "<redacted 1025 chars>",
+              "input": {
+                "type": "<redacted 6 chars>",
+                "properties": {"code": {"type": "<redacted 6 chars>"}},
+                "required": ["<redacted 4 chars>"],
+                "<redacted key 3>": false
+              }
+            }
+          }
+        },
+        "session": {
+          "id": "id-1",
+          "projectID": "id-5",
+          "cost": 0,
+          "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+          "time": {"created": 1000, "updated": 10698, "busy": 7893},
+          "title": "<redacted 14 chars>",
+          "location": {"directory": "/workspace"}
+        }
+      }
+    }
+  },
+  {
+    "client": "opencode",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "cwd": "/workspace",
+      "parent_unknown": false,
+      "hook_event_name": "Stop",
+      "native": {
+        "hook": "<redacted 5 chars>",
+        "event": {
+          "id": "id-9",
+          "created": 12000,
+          "type": "session.execution.succeeded",
+          "durable": {"aggregateID": "id-1", "seq": 20, "version": 1},
+          "data": {"sessionID": "id-1"}
+        },
+        "session": {
+          "id": "id-1",
+          "projectID": "id-5",
+          "cost": 0,
+          "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+          "outcome": "<redacted 9 chars>",
+          "time": {"created": 1000, "updated": 11909, "busy": 7893, "idle": 12000},
+          "title": "<redacted 14 chars>",
+          "location": {"directory": "/workspace"}
+        }
+      }
+    }
+  }
+]

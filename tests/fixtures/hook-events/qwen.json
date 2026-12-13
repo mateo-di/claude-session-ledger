@@ -1,0 +1,166 @@
+[
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "SessionStart",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto_edit",
+      "source": "startup",
+      "model": "<redacted 11 chars>"
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "UserPromptSubmit",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto_edit",
+      "prompt_id": "id-2",
+      "prompt": "<redacted 77 chars>",
+      "submitted_prompt": "<redacted 77 chars>"
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PreToolUse",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto-edit",
+      "prompt_id": "id-2",
+      "tool_name": "write_file",
+      "tool_input": {"file_path": "/workspace/sample.txt", "content": "<redacted 16 chars>"},
+      "tool_use_id": "id-3",
+      "tool_call_id": "id-4"
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PostToolUse",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto-edit",
+      "prompt_id": "id-2",
+      "tool_name": "write_file",
+      "tool_input": {"file_path": "/workspace/sample.txt", "content": "<redacted 16 chars>"},
+      "tool_response": {
+        "llmContent": "<redacted 97 chars>",
+        "returnDisplay": {
+          "fileDiff": "<redacted 166 chars>",
+          "fileName": "<redacted 10 chars>",
+          "filePath": "<redacted 52 chars>",
+          "originalContent": "<redacted 0 chars>",
+          "newContent": "<redacted 16 chars>",
+          "diffStat": {
+            "model_added_lines": 1,
+            "model_removed_lines": 0,
+            "model_added_chars": 15,
+            "model_removed_chars": 0,
+            "user_added_lines": 0,
+            "user_removed_lines": 0,
+            "user_added_chars": 0,
+            "user_removed_chars": 0
+          }
+        }
+      },
+      "tool_use_id": "id-3",
+      "tool_call_id": "id-4",
+      "duration_ms": 0
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PreToolUse",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto-edit",
+      "prompt_id": "id-2",
+      "tool_name": "edit",
+      "tool_input": {
+        "file_path": "/workspace/sample.txt",
+        "old_string": "<redacted 15 chars>",
+        "new_string": "<redacted 14 chars>"
+      },
+      "tool_use_id": "id-5",
+      "tool_call_id": "id-6"
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PostToolUse",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto-edit",
+      "prompt_id": "id-2",
+      "tool_name": "edit",
+      "tool_input": {
+        "file_path": "/workspace/sample.txt",
+        "old_string": "<redacted 15 chars>",
+        "new_string": "<redacted 14 chars>"
+      },
+      "tool_response": {
+        "llmContent": "<redacted 80 chars>",
+        "returnDisplay": {
+          "fileDiff": "<redacted 182 chars>",
+          "fileName": "<redacted 10 chars>",
+          "filePath": "<redacted 52 chars>",
+          "originalContent": "<redacted 16 chars>",
+          "newContent": "<redacted 15 chars>",
+          "diffStat": {
+            "model_added_lines": 1,
+            "model_removed_lines": 1,
+            "model_added_chars": 14,
+            "model_removed_chars": 15,
+            "user_added_lines": 0,
+            "user_removed_lines": 0,
+            "user_added_chars": 0,
+            "user_removed_chars": 0
+          }
+        }
+      },
+      "tool_use_id": "id-5",
+      "tool_call_id": "id-6",
+      "duration_ms": 0
+    }
+  },
+  {
+    "client": "qwen",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "Stop",
+      "timestamp": "<redacted 24 chars>",
+      "permission_mode": "auto_edit",
+      "prompt_id": "id-2",
+      "stop_hook_active": false,
+      "last_assistant_message": "<redacted 8 chars>",
+      "background_tasks": [],
+      "crons": []
+    }
+  }
+]
