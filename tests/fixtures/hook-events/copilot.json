@@ -1,0 +1,66 @@
+[
+  {
+    "client": "copilot",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "SessionStart",
+      "session_id": "id-1",
+      "timestamp": "<redacted 24 chars>",
+      "cwd": "/workspace",
+      "source": "new",
+      "initial_prompt": "<redacted 79 chars>"
+    }
+  },
+  {
+    "client": "copilot",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "UserPromptSubmit",
+      "session_id": "id-1",
+      "timestamp": "<redacted 24 chars>",
+      "cwd": "/workspace",
+      "prompt": "<redacted 79 chars>"
+    }
+  },
+  {
+    "client": "copilot",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "PreToolUse",
+      "session_id": "id-1",
+      "timestamp": "<redacted 24 chars>",
+      "cwd": "/workspace",
+      "tool_use_id": "id-2",
+      "tool_name": "Edit",
+      "tool_input": {
+        "path": "/workspace/sample.txt",
+        "old_str": "<redacted 18 chars>",
+        "new_str": "<redacted 17 chars>"
+      }
+    }
+  },
+  {
+    "client": "copilot",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "Stop",
+      "session_id": "id-1",
+      "timestamp": "<redacted 24 chars>",
+      "cwd": "/workspace",
+      "transcript_path": "/transcripts/session.jsonl",
+      "stop_reason": "<redacted 8 chars>",
+      "stop_hook_active": false
+    }
+  },
+  {
+    "client": "copilot",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "SessionEnd",
+      "session_id": "id-1",
+      "timestamp": "<redacted 24 chars>",
+      "cwd": "/workspace",
+      "reason": "complete"
+    }
+  }
+]

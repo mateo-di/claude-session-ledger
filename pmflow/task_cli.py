@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from pmflow import paths
+from pmflow.hook_event import KINDS
 from pmflow.task_policy import (
     HOOK_CLIENTS,
     IDENTIFIER,
@@ -20,13 +21,14 @@ from pmflow.task_policy import (
 )
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
 
+CLOSE_EXAMPLE = '{"v":1,"id":"close-1","kind":"close","task":"PM-1","evidence":"Tests passed"}'
 CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStart", "Stop")
+HOOK_EVENTS = tuple(KINDS)
 HOOK_ROUTES = (
     "unsupported", "unknown_context", "changed_context", "category_required", "outside_scope",
     "worker_unbound", "worker_launch", "bound", "unbound", "checkpoint", "unbound_checkpoint",
-    "opaque", "identity_unverified", "native_edit", "unavailable",
+    "opaque", "identity_unverified", "native_edit", "unavailable", "lifecycle",
 )
 
 
@@ -241,7 +243,9 @@ def _run(args: argparse.Namespace) -> dict:
         if command == "find" and args.query.startswith("https://"):
             filtering["query"] = policy.issue_url(args.query, context)
         destinations = _destinations(policy)
-        if command == "find" and args.project:
+        if args.project is not None:
+            if not args.project.strip():
+                raise TaskError("project_required", "Specify a nonempty PM project with --project.")
             filtering["project"] = _project(args.project, context, policy)
             destinations = (_route(policy, context, filtering["project"], targets).destination,)
         return {"tasks": [_public(task) for destination in destinations
@@ -352,10 +356,25 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     command("open", "Return the existing issue or the board URL plus local key").add_argument("reference")
     command("status", "Show the current or a specified task").add_argument("reference", nargs="?")
     command("diagnose", "Report local modes and last recognized task hook observations")
-    command("coordinate", "Apply a coordinator lifecycle signal locally").add_argument(
-        "signal", help="Version 1 JSON signal: start, resume, delegate, progress, block or close",
+    coordinate = command("coordinate", "Apply a coordinator lifecycle signal locally")
+    coordinate.add_argument("signal", help="JSON object with v=1, a unique id per event and kind")
+    coordinate.formatter_class = argparse.RawDescriptionHelpFormatter
+    coordinate.epilog = (
+        "Use --client and --session to identify the coordinator. Reuse an id only on retry.\n"
+        "start     ref, title and next_step for a new objective, optionally project\n"
+        "resume    task or ref, optionally project\n"
+        "delegate  child is the verified native execution ID of an unbound worker.\n"
+        "          Never use a worker name or path. Automatic inheritance needs no delegate.\n"
+        "progress  next_step\n"
+        "block     blocker and unblock, optionally next_step\n"
+        "close     evidence as a plain string\n\n"
+        "For close, use task for a specific key or omit it for the current binding.\n"
+        "Replace the example id, task and evidence with your own values.\n"
+        f"  {CLOSE_EXAMPLE}"
     )
-    command("list", "List tasks on the configured board").add_argument("--view", choices=VIEWS, default="all")
+    listing = command("list", "List tasks across configured boards")
+    listing.add_argument("--view", choices=VIEWS, default="all")
+    listing.add_argument("--project", help="Limit results to this PM project on its configured board")
     command("queue", "Inspect the outbound queue without sending")
     sync_mode = command("sync", "Synchronize pending tasks with the configured board").add_mutually_exclusive_group()
     sync_mode.add_argument(

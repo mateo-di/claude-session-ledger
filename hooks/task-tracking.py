@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pmflow import hookguard, paths, state
+from pmflow import hook_event, hookguard, paths, state
 from pmflow.task_policy import HOOK_CLIENTS, IDENTIFIER, TaskPolicy, _config_path
 from pmflow.task_store import Execution, TaskError, TaskStore
 
@@ -24,21 +24,8 @@ PATCH_PREFIXES = (
 )
 CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit"}
 WORKER_EVENTS = {"PrepareWorker", "CancelWorker"}
-HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"} | WORKER_EVENTS
+HOOK_EVENTS = frozenset(hook_event.KINDS) | WORKER_EVENTS
 UNKNOWN_ID = "Native execution identity is unavailable. Check the PM Task integration status."
-NATIVE_EVENTS = {
-    "agy": {"PreInvocation": "UserPromptSubmit"},
-    "copilot": {"SessionEnd": "Stop"},
-    "cursor": {"sessionStart": "SessionStart", "preToolUse": "PreToolUse",
-               "beforeSubmitPrompt": "UserPromptSubmit", "stop": "Stop", "sessionEnd": "Stop",
-               "subagentStart": "SubagentStart"},
-    "gemini": {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit",
-               "AfterAgent": "Stop", "SessionEnd": "Stop"},
-    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop", "session_start": "SessionStart",
-             "user_prompt_submit": "UserPromptSubmit", "pre_tool_use": "PreToolUse",
-             "stop": "Stop", "stop_failure": "Stop", "session_end": "Stop"},
-    "qwen": {"SessionEnd": "Stop"},
-}
 NATIVE_WRITES = {
     "agy": ({"edit_file", "write_file"}, ("Path", "path")),
     "amp": ({"native_edit"}, ()),
@@ -57,35 +44,7 @@ NATIVE_WRITES = {
 }
 
 
-def native_payload(client: str, payload: dict) -> dict:
-    if client not in NATIVE_EVENTS:
-        return payload
-    native = payload.get("hook_event_name")
-    if client == "agy":
-        native = payload.get("hookEventName")
-        tool = payload.get("toolCall")
-        tool = tool if isinstance(tool, dict) else {}
-        payload = {
-            "cwd": payload.get("cwd"), "workspace_roots": payload.get("workspacePaths"),
-            "session_id": payload.get("conversationId"), "agent_id": payload.get("agentId"),
-            "is_subagent": payload.get("isSubagent") or bool(payload.get("parentConversationId")),
-            "tool_name": tool.get("name"), "tool_input": tool.get("args"),
-        }
-    elif client == "cursor":
-        payload = {**payload, "session_id": payload.get("conversation_id", payload.get("session_id"))}
-    elif client == "grok":
-        native = native or payload.get("hookEventName")
-        payload = {"cwd": payload.get("cwd") or payload.get("workspaceRoot"),
-                   "session_id": payload.get("sessionId"), "tool_name": payload.get("toolName"),
-                   "tool_input": payload.get("toolInput"), "agent_id": payload.get("agentId")}
-    roots = payload.get("workspace_roots")
-    if not payload.get("cwd") and isinstance(roots, list) and len(roots) == 1:
-        payload = {**payload, "cwd": roots[0]}
-    return {
-        **payload,
-        "hook_event_name": NATIVE_EVENTS[client].get(native, native) if isinstance(native, str) else None,
-        "agent_id": payload.get("agent_id") or payload.get("subagent_id"),
-    }
+native_payload = hook_event.normalize
 
 
 def _identifier(value: object) -> bool:
@@ -213,17 +172,27 @@ def _summary(binding: dict | None, execution: Execution | None) -> str:
     rule += f"\nUse pm-scaffold.py task status {options} to check the current binding."
     if not binding and execution.execution_id != execution.session_id:
         return f"{rule}\nNo task inherited. Ask the parent coordinator to verify the worker binding before editing."
+    if not binding:
+        rule += ("\nFor a handoff, run pm-scaffold.py task list --view open --json in the project."
+                 " Match the blocker and next step before resuming the same task by key.")
     if binding and binding.get("frozen"):
         rule += " Keep the task inherited at launch. Report progress or a blocker on that task only."
     else:
         rule += (
-            "\nBefore delegating or editing, coordinate the objective locally without asking the user to manage PM."
+            "\nBefore the first edit or worker launch, start or resume the task and confirm it is in progress."
+            " Coordinate locally without asking the user to manage PM."
             f" Use pm-scaffold.py task coordinate '<JSON>' {options} --json."
             " Send v=1, a unique id per event (reuse it on retry), and kind."
             " Use start with stable ref, title, next_step and the authorized project when known for a new objective,"
-            " resume with task for an existing one, and delegate with child for a known worker ID."
-            " Resolve ambiguous matches before editing. Use progress with next_step, block with blocker and unblock,"
-            " or close with verified evidence. Never copy prompts or private data into signals."
+            " or resume with task for an existing one. Native workers inherit automatically at launch."
+            " Use delegate only for an unbound worker with a verified native execution ID."
+            " Never use worker names or paths as IDs."
+            " Resolve ambiguous matches before editing. Resume preserves the task state."
+            " Once the blocker is resolved, send progress with next_step to restore in_progress before editing."
+            " When waiting on input, record block with blocker, unblock and next_step before stopping."
+            " After verifying the result, close with only"
+            ' {"v":1,"id":"<unique-id>","kind":"close","task":"<PM-key>","evidence":"<verified result>"}.'
+            " Replace placeholders and keep evidence a short string. Never copy prompts or private data into signals."
         )
     if binding:
         return f"{rule}\nBound task: {binding['task_key']} ({binding['state']})."
@@ -234,7 +203,18 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
     kind = event.get("hook_event_name")
     if not isinstance(kind, str) or kind not in HOOK_EVENTS:
         return {"decision": "observe", "route": "unsupported"}
-    execution = execution_for(client, event)
+    targets = tool_targets(client, event) if kind == "PreToolUse" else None
+    envelope = hook_event.event_envelope(client, event, targets=targets)
+    if envelope is not None:
+        session = envelope["session"]
+        execution = Execution(client, session["native_id"], session["execution_id"])
+        cwd = envelope["cwd"]
+        if envelope["kind"] == "tool.pre" and targets is not None:
+            targets = tuple(envelope["tool"]["targets"])
+    else:
+        # Metadata errors must not bypass the existing edit and identity checks.
+        execution = execution_for(client, event)
+        cwd = event.get("cwd")
     launch_id = event.get("launch_id") if client == "opencode" else None
     if kind in WORKER_EVENTS and client != "opencode":
         return {"decision": "observe", "route": "worker_unbound"}
@@ -243,14 +223,14 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             store.cancel_worker_launch(launch_id, execution, "personal")
         return {"decision": "observe", "route": "worker_cancelled"}
     unresolved_worker = client == "opencode" and bool(event.get("parent_unknown"))
-    cwd = event.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         if (enabled and (kind == "PrepareWorker" or (
-                unresolved_worker and kind == "PreToolUse" and tool_targets(client, event) is not None
+                unresolved_worker and targets is not None
         )) and store.modes()["hook_mode"] == "enforce"):
             return {"decision": "blocked", "route": "unknown_context", "reason": UNKNOWN_ID}
         return {"decision": "observe", "route": "unknown_context", "reason": UNKNOWN_ID}
-    targets = tool_targets(client, event) if kind == "PreToolUse" else None
+    if kind in {"PostToolUse", "PreCompact", "SubagentStop"}:
+        return {"decision": "observe", "route": "lifecycle"}
     if kind == "PreToolUse" and targets is None:
         return {"decision": "observe", "route": "opaque"}
     parent = None
@@ -305,7 +285,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 if kind == "PrepareWorker":
                     return {"decision": "blocked" if enforce else "observe", "route": "category_required",
                             "reason": f"Link a task with --category {candidate} before delegating."}
-                if kind == "Stop" and execution:
+                if kind in {"Stop", "SessionEnd"} and execution:
                     return {"decision": "observe", "route": "unbound_checkpoint"}
                 if targets is not None:
                     return {"decision": "blocked" if enforce and (execution or unresolved_worker) else "observe",
@@ -348,7 +328,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             "event": kind, "context": _summary(binding, execution),
             "task_key": binding["task_key"] if binding else None,
         }
-    if kind == "Stop":
+    if kind in {"Stop", "SessionEnd"}:
         if not execution:
             return {"decision": "observe", "route": "identity_unverified"}
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}

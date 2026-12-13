@@ -1,11 +1,9 @@
 #!/usr/bin/env -S python3 -I
 """pm-flow hook dispatcher.
 
-Claude Code sends the hook payload as JSON on stdin; this script acts on
-hook_event_name. A hook must never block or break the user's session, so every
-path exits 0 and failures are counted in errors.jsonl, which the next digest
-shows. Only deterministic work happens here; anything slow belongs in a
-detached worker.
+With --client, return the native task decision for the JSON payload on stdin.
+Without arguments, run the Claude Code journal hook. Journal failures are
+counted in errors.jsonl and must never block the session.
 """
 import json
 import os
@@ -135,6 +133,11 @@ def _record(where: str, exc: BaseException) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 1:
+        from runpy import run_path
+
+        run_path(str(Path(__file__).resolve().parents[1] / "hooks" / "task-tracking.py"), run_name="__main__")
+        return
     if hookguard.headless():
         return
     try:

@@ -1,0 +1,106 @@
+[
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "SessionStart",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "source": "startup"
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "turn_id": "id-2",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "UserPromptSubmit",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "prompt": "<redacted 55 chars>"
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-3",
+      "turn_id": "id-4",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PreToolUse",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "tool_name": "Bash",
+      "tool_input": {"command": "<redacted 3 chars>"},
+      "tool_use_id": "id-5"
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "turn_id": "id-2",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PreToolUse",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "tool_name": "apply_patch",
+      "tool_input": {"command": "<redacted 72 chars>"},
+      "tool_use_id": "id-6",
+      "tool_target_is_remote": false
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "turn_id": "id-2",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "PostToolUse",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "tool_name": "apply_patch",
+      "tool_input": {"command": "<redacted 72 chars>"},
+      "tool_response": "<redacted 94 chars>",
+      "tool_use_id": "id-6",
+      "tool_target_is_remote": false
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "turn_id": "id-2",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "Stop",
+      "model": "<redacted 11 chars>",
+      "permission_mode": "bypassPermissions",
+      "stop_hook_active": false,
+      "last_assistant_message": "<redacted 10 chars>"
+    }
+  },
+  {
+    "client": "codex",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "SessionEnd",
+      "reason": "other"
+    }
+  }
+]
