@@ -9,7 +9,6 @@ import sqlite3
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from pmflow import paths
 from pmflow.hook_event import KINDS
@@ -21,9 +20,6 @@ from pmflow.task_policy import (
     TaskPolicy,
 )
 from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskStore
-
-if TYPE_CHECKING:
-    from pmflow.task_sync import TaskSync
 
 CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
@@ -137,28 +133,13 @@ def _project(explicit: str | None, context: TaskContext, policy: TaskPolicy) -> 
     return project.relative_to(root).as_posix()
 
 
-def _project_routes(policy: TaskPolicy) -> bool:
-    """Whether the policy routes each stored PM project to its own destination.
-
-    A policy without project routes keeps its single destination for every task.
-    """
-    return hasattr(policy, "destination_for")
-
-
 def _destinations(policy: TaskPolicy) -> tuple[str, ...]:
     """Every destination the policy routes tasks to, its default first."""
-    routes = policy.tracking_destinations if _project_routes(policy) else None
-    return tuple(dict.fromkeys((policy.destination, *(routes or ()))))
-
-
-def _board_url(policy: TaskPolicy, destination: str) -> str | None:
-    return policy.tracking_destination(destination).board_url if _project_routes(policy) else policy.board_url
+    return tuple(dict.fromkeys((policy.destination, *(policy.tracking_destinations or ()))))
 
 
 def _route(policy: TaskPolicy, context: TaskContext, project: str, targets: tuple = ()) -> TaskContext:
     """The context on the destination the policy routes the stored PM project to."""
-    if not _project_routes(policy):
-        return context
     return policy.context(context.cwd, category=context.category, targets=targets, project=project)
 
 
@@ -167,8 +148,6 @@ def _existing(
     reference: str | None = None, execution: Execution | None = None,
 ) -> TaskContext:
     """Keep an existing task on the route of its own project, wherever the current directory routes."""
-    if not _project_routes(policy):
-        return context
     task = store.locate(context.profile, reference=reference, execution=execution)
     if task is None:
         return context
@@ -176,13 +155,6 @@ def _existing(
     if routed.destination != task["destination"]:
         raise TaskError("route_changed", "The task's project now routes to another destination.")
     return routed
-
-
-def _drain(sync: "TaskSync", policy: TaskPolicy, context: TaskContext, automatic: bool) -> dict:
-    """Drain every configured destination when the policy routes projects, else the context's one."""
-    if _project_routes(policy):
-        return sync.sync(context.profile, automatic=automatic)
-    return sync.sync(context.profile, context.destination, automatic=automatic)
 
 
 def _public(task: dict) -> dict:
@@ -244,7 +216,8 @@ def _run(args: argparse.Namespace) -> dict:
 
     if command == "open":
         task = store.resume(reference, **scope)
-        url = policy.issue_url(task["issue_url"], context) if task["issue_url"] else _board_url(policy, context.destination)
+        url = (policy.issue_url(task["issue_url"], context) if task["issue_url"]
+               else policy.tracking_destination(context.destination).board_url)
         return {"task_key": task["task_key"], "url": url, "kind": "issue" if task["issue_url"] else "board"}
 
     if command == "update":
@@ -268,11 +241,12 @@ def _run(args: argparse.Namespace) -> dict:
         filtering = {"view": args.view} if command == "list" else {"query": args.query, "scope": context.scope}
         if command == "find" and args.query.startswith("https://"):
             filtering["query"] = policy.issue_url(args.query, context)
-        destination = context.destination
+        destinations = _destinations(policy)
         if command == "find" and args.project:
             filtering["project"] = _project(args.project, context, policy)
-            destination = _route(policy, context, filtering["project"], targets).destination
-        return {"tasks": [_public(task) for task in store.list(context.profile, destination, **filtering)]}
+            destinations = (_route(policy, context, filtering["project"], targets).destination,)
+        return {"tasks": [_public(task) for destination in destinations
+                          for task in store.list(context.profile, destination, **filtering)]}
 
     if command == "queue":
         sync = TaskSync(store)
@@ -286,7 +260,7 @@ def _run(args: argparse.Namespace) -> dict:
             return sync.check()
         if args.audit is not None:
             return sync.audit(context.profile, context.destination, after=args.audit)
-        return _drain(sync, policy, context, args.automatic)
+        return sync.sync(context.profile, automatic=args.automatic)
 
     if command == "reconcile":
         task = store.resume(reference, **scope)
