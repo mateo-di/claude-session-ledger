@@ -106,8 +106,20 @@ class TaskHooksTest(unittest.TestCase):
         context = result["hookSpecificOutput"]["additionalContext"]
         self.assertEqual(self.store.list(self.context.profile, self.context.destination), [])
         self.assertNotIn(prompt, context)
+        self.assertIn("task list --view open --json", context)
+        self.assertIn("Native workers inherit automatically at launch", context)
+        self.assertIn("delegate only for an unbound worker with a verified native execution ID", context)
+        self.assertIn("Never use worker names or paths as IDs", context)
+        self.assertIn("Resume preserves the task state", context)
+        self.assertIn("Once the blocker is resolved, send progress with next_step to restore in_progress", context)
         self.assertIn("task coordinate", context)
         self.assertIn("--client codex --session fixture-session", context)
+        example, _ = json.JSONDecoder().raw_decode(context[context.index("{"):])
+        self.assertEqual(set(example), {"v", "id", "kind", "task", "evidence"})
+        self.assertEqual((example["v"], example["kind"]), (1, "close"))
+        for field in ("id", "task", "evidence"):
+            self.assertIsInstance(example[field], str)
+            self.assertTrue(example[field])
 
     def test_native_edit_skips_cli_imports_and_preserves_parser_fallback(self):
         payload = json.dumps({

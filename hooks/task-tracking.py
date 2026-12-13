@@ -212,17 +212,27 @@ def _summary(binding: dict | None, execution: Execution | None) -> str:
     rule += f"\nUse pm-scaffold.py task status {options} to check the current binding."
     if not binding and execution.execution_id != execution.session_id:
         return f"{rule}\nNo task inherited. Ask the parent coordinator to verify the worker binding before editing."
+    if not binding:
+        rule += ("\nFor a handoff, run pm-scaffold.py task list --view open --json in the project."
+                 " Match the blocker and next step before resuming the same task by key.")
     if binding and binding.get("frozen"):
         rule += " Keep the task inherited at launch. Report progress or a blocker on that task only."
     else:
         rule += (
-            "\nBefore delegating or editing, coordinate the objective locally without asking the user to manage PM."
+            "\nBefore the first edit or worker launch, start or resume the task and confirm it is in progress."
+            " Coordinate locally without asking the user to manage PM."
             f" Use pm-scaffold.py task coordinate '<JSON>' {options} --json."
             " Send v=1, a unique id per event (reuse it on retry), and kind."
             " Use start with stable ref, title, next_step and the authorized project when known for a new objective,"
-            " resume with task for an existing one, and delegate with child for a known worker ID."
-            " Resolve ambiguous matches before editing. Use progress with next_step, block with blocker and unblock,"
-            " or close with verified evidence. Never copy prompts or private data into signals."
+            " or resume with task for an existing one. Native workers inherit automatically at launch."
+            " Use delegate only for an unbound worker with a verified native execution ID."
+            " Never use worker names or paths as IDs."
+            " Resolve ambiguous matches before editing. Resume preserves the task state."
+            " Once the blocker is resolved, send progress with next_step to restore in_progress before editing."
+            " When waiting on input, record block with blocker, unblock and next_step before stopping."
+            " After verifying the result, close with only"
+            ' {"v":1,"id":"<unique-id>","kind":"close","task":"<PM-key>","evidence":"<verified result>"}.'
+            " Replace placeholders and keep evidence a short string. Never copy prompts or private data into signals."
         )
     if binding:
         return f"{rule}\nBound task: {binding['task_key']} ({binding['state']})."
