@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pmflow import hookguard, paths, state
+from pmflow import hook_event, hookguard, paths, state
 from pmflow.task_policy import HOOK_CLIENTS, IDENTIFIER, TaskPolicy, _config_path
 from pmflow.task_store import Execution, TaskError, TaskStore
 
@@ -23,21 +23,8 @@ PATCH_PREFIXES = (
     "*** Move to: ",
 )
 CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit"}
-HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"}
+HOOK_EVENTS = frozenset(hook_event.KINDS)
 UNKNOWN_ID = "Native execution identity is unavailable. Check the PM Task integration status."
-NATIVE_EVENTS = {
-    "agy": {"PreInvocation": "UserPromptSubmit"},
-    "copilot": {"SessionEnd": "Stop"},
-    "cursor": {"sessionStart": "SessionStart", "preToolUse": "PreToolUse",
-               "beforeSubmitPrompt": "UserPromptSubmit", "stop": "Stop", "sessionEnd": "Stop",
-               "subagentStart": "SubagentStart"},
-    "gemini": {"BeforeTool": "PreToolUse", "BeforeAgent": "UserPromptSubmit",
-               "AfterAgent": "Stop", "SessionEnd": "Stop"},
-    "grok": {"StopFailure": "Stop", "SessionEnd": "Stop", "session_start": "SessionStart",
-             "user_prompt_submit": "UserPromptSubmit", "pre_tool_use": "PreToolUse",
-             "stop": "Stop", "stop_failure": "Stop", "session_end": "Stop"},
-    "qwen": {"SessionEnd": "Stop"},
-}
 NATIVE_WRITES = {
     "agy": ({"edit_file", "write_file"}, ("Path", "path")),
     "amp": ({"native_edit"}, ()),
@@ -56,35 +43,7 @@ NATIVE_WRITES = {
 }
 
 
-def native_payload(client: str, payload: dict) -> dict:
-    if client not in NATIVE_EVENTS:
-        return payload
-    native = payload.get("hook_event_name")
-    if client == "agy":
-        native = payload.get("hookEventName")
-        tool = payload.get("toolCall")
-        tool = tool if isinstance(tool, dict) else {}
-        payload = {
-            "cwd": payload.get("cwd"), "workspace_roots": payload.get("workspacePaths"),
-            "session_id": payload.get("conversationId"), "agent_id": payload.get("agentId"),
-            "is_subagent": payload.get("isSubagent") or bool(payload.get("parentConversationId")),
-            "tool_name": tool.get("name"), "tool_input": tool.get("args"),
-        }
-    elif client == "cursor":
-        payload = {**payload, "session_id": payload.get("conversation_id", payload.get("session_id"))}
-    elif client == "grok":
-        native = native or payload.get("hookEventName")
-        payload = {"cwd": payload.get("cwd") or payload.get("workspaceRoot"),
-                   "session_id": payload.get("sessionId"), "tool_name": payload.get("toolName"),
-                   "tool_input": payload.get("toolInput"), "agent_id": payload.get("agentId")}
-    roots = payload.get("workspace_roots")
-    if not payload.get("cwd") and isinstance(roots, list) and len(roots) == 1:
-        payload = {**payload, "cwd": roots[0]}
-    return {
-        **payload,
-        "hook_event_name": NATIVE_EVENTS[client].get(native, native) if isinstance(native, str) else None,
-        "agent_id": payload.get("agent_id") or payload.get("subagent_id"),
-    }
+native_payload = hook_event.normalize
 
 
 def _identifier(value: object) -> bool:
@@ -233,11 +192,22 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
     kind = event.get("hook_event_name")
     if not isinstance(kind, str) or kind not in HOOK_EVENTS:
         return {"decision": "observe", "route": "unsupported"}
-    execution = execution_for(client, event)
-    cwd = event.get("cwd")
+    targets = tool_targets(client, event) if kind == "PreToolUse" else None
+    envelope = hook_event.event_envelope(client, event, targets=targets)
+    if envelope is not None:
+        session = envelope["session"]
+        execution = Execution(client, session["native_id"], session["execution_id"])
+        cwd = envelope["cwd"]
+        if envelope["kind"] == "tool.pre" and targets is not None:
+            targets = tuple(envelope["tool"]["targets"])
+    else:
+        # Metadata errors must not bypass the existing edit and identity checks.
+        execution = execution_for(client, event)
+        cwd = event.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         return {"decision": "observe", "route": "unknown_context", "reason": UNKNOWN_ID}
-    targets = tool_targets(client, event) if kind == "PreToolUse" else None
+    if kind in {"PostToolUse", "PreCompact", "SubagentStop"}:
+        return {"decision": "observe", "route": "lifecycle"}
     if kind == "PreToolUse" and targets is None:
         return {"decision": "observe", "route": "opaque"}
     parent = None
@@ -283,7 +253,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 if kind in CONTEXT_EVENTS:
                     return {"decision": "observe", "route": "category_required", "event": kind,
                             "context": _summary(None, execution) + "\nUse an explicit personal --category."}
-                if kind == "Stop" and execution:
+                if kind in {"Stop", "SessionEnd"} and execution:
                     return {"decision": "observe", "route": "unbound_checkpoint"}
                 if targets is not None:
                     return {"decision": "blocked" if enforce and execution else "observe",
@@ -308,7 +278,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             "event": kind, "context": _summary(binding, execution),
             "task_key": binding["task_key"] if binding else None,
         }
-    if kind == "Stop":
+    if kind in {"Stop", "SessionEnd"}:
         if not execution:
             return {"decision": "observe", "route": "identity_unverified"}
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}
