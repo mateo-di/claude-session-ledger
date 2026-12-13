@@ -395,6 +395,34 @@ class CoordinationTest(unittest.TestCase):
         self.assertEqual(malformed["error"]["code"], "invalid_signal")
         self.assertEqual(self.cli("coordinate", "{}", expect=1)["error"]["code"], "invalid_execution")
 
+    def test_close_help_and_validation_show_the_expected_signal_without_echoing_input(self):
+        help_text = subprocess.run(
+            [str(PM), "task", "coordinate", "--help"], env=self.env, cwd=self.personal,
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+        example = json.loads(next(line.strip() for line in help_text.splitlines() if line.strip().startswith("{")))
+        self.assertEqual(example["kind"], "close")
+        self.coordinate(self.signal("start", title="Verify receipt", next_step="Read it back"))
+        for fields in ({"evidence": ["private-value"]}, {"result": "private-value"}):
+            error = self.coordinate(self.signal("close", **fields), expect=1)["error"]
+            self.assertEqual(error["code"], "invalid_signal")
+            self.assertIn("evidence", error["message"])
+            self.assertIn("string", error["message"])
+            self.assertNotIn("private-value", json.dumps(error))
+        self.assertEqual(self.coordinate(example)["task"]["state"], "done")
+
+    def test_project_filter_limits_discovery_even_when_projects_share_a_board(self):
+        for name in ("alpha", "beta"):
+            self.coordinate(self.signal("start", project=name, title=f"Receipt for {name}", next_step="Read"))
+        for args in (("list", "--view", "open"), ("find", "receipt")):
+            self.assertEqual([t["task_key"] for t in self.cli(*args)["tasks"]], ["PM-1", "PM-2"])
+            explicit = self.cli(*args, "--project", "beta")
+            self.assertEqual([t["task_key"] for t in explicit["tasks"]], ["PM-2"])
+            for empty in ("", "  "):
+                rejected = self.cli(*args, "--project", empty, expect=1)
+                self.assertEqual(rejected["error"]["code"], "project_required")
+                self.assertNotIn("tasks", rejected)
+
     def test_tasks_keep_the_destination_their_project_routes_to(self):
         policy = RoutedPolicy(self.policy, {"alpha": "alpha-board", "beta": "beta-board"})
         context = policy.context(self.repo)
@@ -466,8 +494,9 @@ class CoordinationTest(unittest.TestCase):
         opened = self.run_routed(policy, "open", "PM-2")
         self.assertEqual((opened["url"], opened["kind"]), ("https://github.com/users/example/projects/beta-board", "board"))
         for name, key in (("alpha", "PM-1"), ("beta", "PM-2")):
-            found = self.run_routed(policy, "find", "Publicar", "--project", name)["tasks"]
-            self.assertEqual([task["task_key"] for task in found], [key])
+            for args in (("list",), ("find", "Publicar")):
+                found = self.run_routed(policy, *args, "--project", name)["tasks"]
+                self.assertEqual([task["task_key"] for task in found], [key])
         listed = self.run_routed(policy, "list")["tasks"]
         self.assertEqual([(task["task_key"], task["destination"]) for task in listed],
                          [("PM-1", "alpha-board"), ("PM-2", "beta-board")])

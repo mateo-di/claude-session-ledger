@@ -10,7 +10,7 @@ import hashlib
 import json
 import sqlite3
 
-from pmflow.task_cli import _project, _route
+from pmflow.task_cli import CLOSE_EXAMPLE, _project, _route
 from pmflow.task_policy import IDENTIFIER, TaskContext, TaskPolicy
 from pmflow.task_store import Execution, TaskError, TaskStore, _title_key
 
@@ -48,7 +48,8 @@ def _identifier(value: object) -> bool:
 def _parse(signal: object, policy: TaskPolicy, context: TaskContext) -> dict:
     if (not isinstance(signal, dict) or type(signal.get("v")) is not int or signal["v"] != 1
             or not isinstance(signal.get("kind"), str) or signal["kind"] not in KINDS):
-        raise TaskError("invalid_signal", "Expected a version 1 coordinator signal of a known kind.")
+        raise TaskError("invalid_signal", "Use a JSON object with v=1, a unique id and a known kind. "
+                        "See pm task coordinate --help.")
     kind = signal["kind"]
     fields = {key: value for key, value in signal.items() if key not in ("v", "id", "kind")}
     distinct = fields.get("distinct_from", [])
@@ -58,7 +59,12 @@ def _parse(signal: object, policy: TaskPolicy, context: TaskContext) -> dict:
             or ("project" in fields and (not isinstance(fields["project"], str) or not fields["project"].strip()))
             or not isinstance(distinct, list) or not all(_identifier(key) for key in distinct)
             or any(not isinstance(fields[name], str) for name in TEXT_FIELDS if name in fields)):
-        raise TaskError("invalid_signal", f"The {kind} signal has missing, unexpected or malformed fields.")
+        if kind == "close":
+            raise TaskError("invalid_signal", "Use a unique id, optional task key and evidence as a plain string. "
+                            f"Replace the values in this example {CLOSE_EXAMPLE}")
+        allowed = ", ".join(sorted(KINDS[kind]))
+        raise TaskError("invalid_signal", f"Check the {kind} signal. Allowed fields are v, id, kind, {allowed}. "
+                        "See pm task coordinate --help.")
     for name in TEXT_FIELDS:
         if name in fields:
             fields[name] = policy.text(name, fields[name])
