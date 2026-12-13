@@ -3,8 +3,8 @@ import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 
 const script = fileURLToPath(new URL("../../bin/pm-hook", import.meta.url))
-type Result = { decision?: string; reason?: string; context?: string }
-type Session = { parentID?: string; location?: { directory?: string } }
+type Result = { decision?: string; reason?: string; context?: string; route?: string; launch_id?: string; enforcing?: boolean }
+type Session = { parentID?: string; fork?: object; location?: { directory?: string } }
 type Hook = "context" | "execute.before" | "event"
 
 function captureNative(hook: Hook, event: unknown, session: Session | null): { native?: unknown } {
@@ -48,42 +48,98 @@ export default Plugin.define({
   async setup(ctx) {
     const controller = new AbortController()
     const enforce = ctx.options.enforce === true
-    type SessionInput = Parameters<typeof ctx.session.get>[0]
+    type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
     const lastPrompt = new Map<string, string>()
-    const children = new Map<string, Promise<Result>>()
     const active = new Set<string>()
-    async function eventIdentity(sessionID: SessionInput["sessionID"]) {
+    const parents = new Map<string, string | null | false>()
+    const locations = new Map<string, string>()
+
+    function recordParent(id: string, parent: string | null) {
+      const known = parents.get(id)
+      if (known !== undefined && known !== parent) {
+        parents.set(id, false)
+        return false
+      }
+      parents.set(id, parent)
+      return true
+    }
+
+    async function eventIdentity(sessionID: SessionID) {
+      let session: Session | null = null
       try {
-        const session = (await ctx.session.get({ sessionID })) as Session
-        const seen = new Set<string>([sessionID])
-        let root: string = sessionID
-        let parent = session.parentID
-        while (parent) {
-          if (seen.has(parent) || seen.size >= 32) throw new Error("Invalid parent chain")
-          seen.add(parent)
-          root = parent
-          parent = (await ctx.session.get({ sessionID: parent as SessionInput["sessionID"] })).parentID
+        session = (await ctx.session.get({ sessionID })) as Session
+        if (session.location?.directory) locations.set(String(sessionID), session.location.directory)
+        const parentID = session.fork ? null : session.parentID ?? null
+        let root = String(sessionID)
+        if (!recordParent(root, parentID)) throw new Error("Conflicting session parent")
+        const seen = new Set([root])
+        let ancestor = parentID
+        while (ancestor) {
+          if (seen.has(ancestor) || seen.size >= 32) throw new Error("Invalid parent chain")
+          seen.add(ancestor)
+          root = ancestor
+          const parent = (await ctx.session.get({ sessionID: ancestor as SessionID })) as Session
+          ancestor = parent.fork ? null : parent.parentID ?? null
+          if (!recordParent(root, ancestor)) throw new Error("Conflicting session parent")
         }
-        const identity = {
-          session_id: root,
-          cwd: session.location?.directory,
-          agent_id: session.parentID ? sessionID : undefined,
-          parent_agent_id: session.parentID,
+        return {
+          session,
+          identity: {
+            session_id: root,
+            cwd: session.location?.directory,
+            ...(parentID ? { agent_id: String(sessionID), parent_agent_id: parentID } : {}),
+          },
         }
-        if (session.parentID) {
-          if (!children.has(sessionID)) {
-            children.set(sessionID, evaluate({ ...identity, hook_event_name: "SubagentStart" }, enforce))
-          }
-          await children.get(sessionID)
-        }
-        return { session, identity }
       } catch {
         return {
-          session: null,
-          identity: { session_id: String(sessionID), parent_unknown: true },
+          session,
+          identity: { session_id: String(sessionID), cwd: session?.location?.directory ?? locations.get(String(sessionID)), parent_unknown: true },
         }
       }
     }
+
+    await ctx.tool.transform((editor) => {
+      editor.update("subagent", (tool) => {
+        const execute = tool.execute
+        tool.execute = async (input, context) => {
+          if (input && typeof input === "object" && "sessionID" in input && input.sessionID) {
+            return execute(input, context)
+          }
+          const { identity } = await eventIdentity(context.sessionID)
+          const prepared = await evaluate({ ...identity, hook_event_name: "PrepareWorker" }, enforce)
+          if (prepared.decision === "blocked"
+              || (enforce && (prepared.decision !== "observe" || !prepared.route || prepared.route === "unavailable"))) {
+            throw new Error(prepared.reason ?? "PM Flow could not verify the delegation context.")
+          }
+          if (!prepared.launch_id) return execute(input, context)
+          let linked = false
+          const forwarded = Object.defineProperties({}, {
+            ...Object.getOwnPropertyDescriptors(context),
+            progress: {
+              enumerable: true,
+              value: async (metadata: Record<string, unknown>) => {
+                if (!linked && metadata.status === "running" && typeof metadata.sessionID === "string") {
+                  const { identity: child } = await eventIdentity(metadata.sessionID as SessionID)
+                  if (child.parent_agent_id === String(context.sessionID)) {
+                    const result = await evaluate({
+                      ...child, hook_event_name: "SubagentStart", launch_id: prepared.launch_id,
+                    }, enforce)
+                    linked = result.route === "worker_launch"
+                  }
+                  if (!linked && prepared.enforcing) throw new Error("PM Flow could not preserve the worker's original task.")
+                }
+                await context.progress(metadata)
+              },
+            },
+          }) as typeof context
+          try {
+            return await execute(input, forwarded)
+          } finally {
+            if (!linked) await evaluate({ ...identity, hook_event_name: "CancelWorker", launch_id: prepared.launch_id }, enforce)
+          }
+        }
+      })
+    })
 
     await ctx.session.hook("context", async (event) => {
       const prompt = event.messages.findLast(message => message.role === "user")
@@ -111,25 +167,40 @@ export default Plugin.define({
         throw new Error(result.reason ?? "PM Task registration is required before this edit.")
       }
     })
+    async function checkpoint(sessionID: SessionID, event: unknown) {
+      const { session, identity } = await eventIdentity(sessionID)
+      await evaluate({
+        ...identity, hook_event_name: "Stop",
+        ...captureNative("event", event, session),
+      }, enforce)
+    }
+
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-          if (event.type === "session.deleted") {
-            lastPrompt.delete(event.data.sessionID)
-            children.delete(event.data.sessionID)
-            active.delete(event.data.sessionID)
-            continue
+          if (event.type === "session.created") {
+            const { sessionID, parentID, location } = event.data
+            recordParent(String(sessionID), parentID ? String(parentID) : null)
+            if (location.directory) locations.set(String(sessionID), location.directory)
+          } else if (event.type === "session.forked") {
+            recordParent(String(event.data.sessionID), null)
+          } else if (event.type === "session.deleted") {
+            const id = String(event.data.sessionID)
+            parents.delete(id)
+            locations.delete(id)
+            active.delete(id)
+            lastPrompt.delete(id)
+          } else if (event.type === "session.moved") {
+            const id = String(event.data.sessionID)
+            if (event.data.location.directory) locations.set(id, event.data.location.directory)
+            else locations.delete(id)
+          } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed"
+              || event.type === "session.execution.interrupted" || event.type === "session.idle") {
+            if (!active.delete(event.data.sessionID)) continue
+            void checkpoint(event.data.sessionID, event).catch(() => {
+              console.error("PM Task checkpoint could not be recorded.")
+            })
           }
-          if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed"
-              && event.type !== "session.execution.interrupted" && event.type !== "session.idle") continue
-          const id = event.data.sessionID
-          if (!active.delete(id)) continue
-          const { session, identity } = await eventIdentity(id)
-          await evaluate({
-            ...identity,
-            hook_event_name: "Stop",
-            ...captureNative("event", event, session),
-          }, enforce)
         }
       } catch {
         if (!controller.signal.aborted) console.error("PM Task checkpoint subscription stopped.")

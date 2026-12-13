@@ -23,7 +23,8 @@ PATCH_PREFIXES = (
     "*** Move to: ",
 )
 CONTEXT_EVENTS = {"SessionStart", "UserPromptSubmit"}
-HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"}
+WORKER_EVENTS = {"PrepareWorker", "CancelWorker"}
+HOOK_EVENTS = CONTEXT_EVENTS | {"PreToolUse", "SubagentStart", "Stop"} | WORKER_EVENTS
 UNKNOWN_ID = "Native execution identity is unavailable. Check the PM Task integration status."
 NATIVE_EVENTS = {
     "agy": {"PreInvocation": "UserPromptSubmit"},
@@ -234,8 +235,20 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
     if not isinstance(kind, str) or kind not in HOOK_EVENTS:
         return {"decision": "observe", "route": "unsupported"}
     execution = execution_for(client, event)
+    launch_id = event.get("launch_id") if client == "opencode" else None
+    if kind in WORKER_EVENTS and client != "opencode":
+        return {"decision": "observe", "route": "worker_unbound"}
+    if kind == "CancelWorker":
+        if execution and _identifier(launch_id):
+            store.cancel_worker_launch(launch_id, execution, "personal")
+        return {"decision": "observe", "route": "worker_cancelled"}
+    unresolved_worker = client == "opencode" and bool(event.get("parent_unknown"))
     cwd = event.get("cwd")
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        if (enabled and (kind == "PrepareWorker" or (
+                unresolved_worker and kind == "PreToolUse" and tool_targets(client, event) is not None
+        )) and store.modes()["hook_mode"] == "enforce"):
+            return {"decision": "blocked", "route": "unknown_context", "reason": UNKNOWN_ID}
         return {"decision": "observe", "route": "unknown_context", "reason": UNKNOWN_ID}
     targets = tool_targets(client, event) if kind == "PreToolUse" else None
     if kind == "PreToolUse" and targets is None:
@@ -249,6 +262,10 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
             parent = Execution(client, execution.session_id, parent_id)
     # Resolve the bound project's current route before checking the stored destination and context.
     mode, previous = store.hook_state(None, parent or execution)
+    if kind == "SubagentStart" and client == "opencode" and "launch_id" in event:
+        if not parent or not _identifier(launch_id):
+            return {"decision": "observe", "route": "worker_unbound"}
+        previous = store.worker_launch(launch_id, parent, "personal")
     project = previous["project"] if previous else None
     enforce = enabled and mode == "enforce"
     category = previous["scope"].removeprefix("category:") if (
@@ -270,7 +287,7 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 "decision": "blocked", "route": "changed_context",
                 "reason": "Effective work scope changed. Start a session in the target scope before editing.",
             }
-        if exc.code == "unknown_context" and targets is not None and enforce:
+        if exc.code == "unknown_context" and (targets is not None or kind == "PrepareWorker") and enforce:
             physical = Path(cwd).resolve()
             if (any(physical.is_relative_to(root) for root in policy.repositories)
                     and not any(physical.is_relative_to(root) for root in policy.excluded_roots)):
@@ -285,21 +302,38 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
                 if kind in CONTEXT_EVENTS:
                     return {"decision": "observe", "route": "category_required", "event": kind,
                             "context": _summary(None, execution) + "\nUse an explicit personal --category."}
+                if kind == "PrepareWorker":
+                    return {"decision": "blocked" if enforce else "observe", "route": "category_required",
+                            "reason": f"Link a task with --category {candidate} before delegating."}
                 if kind == "Stop" and execution:
                     return {"decision": "observe", "route": "unbound_checkpoint"}
                 if targets is not None:
-                    return {"decision": "blocked" if enforce and execution else "observe",
+                    return {"decision": "blocked" if enforce and (execution or unresolved_worker) else "observe",
                             "route": "category_required", "reason": "Bind a task with an explicit personal category.",
                             "visible": True}
                 break
         return {"decision": "observe", "route": "outside_scope"}
+
+    if kind == "PrepareWorker":
+        if not execution:
+            return {"decision": "blocked" if enforce else "observe", "route": "identity_unverified",
+                    "reason": UNKNOWN_ID}
+        try:
+            launch_id = store.prepare_worker_launch(execution, **launch.store_args())
+        except (TaskError, sqlite3.Error):
+            return {
+                "decision": "blocked" if enforce else "observe", "route": "worker_unbound",
+                "reason": "Start or resume the PM Flow objective before delegating. "
+                          f"Use pm-scaffold.py task coordinate with {_execution_options(execution)}.",
+            }
+        return {"decision": "observe", "route": "worker_prepared", "launch_id": launch_id, "enforcing": enforce}
 
     if kind == "SubagentStart":
         if not (parent and execution and previous):
             return {"decision": "observe", "route": "worker_unbound"}
         try:
             store.inherit(
-                execution, parent, expected_reference=previous["task_key"],
+                execution, parent, expected_reference=previous["task_key"], launch_id=launch_id,
                 require_unambiguous=client == "codex" and event.get("parent_agent_id") is None,
                 **launch.store_args(),
             )
@@ -320,7 +354,8 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         return {"decision": "observe", "route": "checkpoint" if binding else "unbound_checkpoint"}
 
     if not execution:
-        return {"decision": "observe", "route": "identity_unverified", "reason": UNKNOWN_ID, "visible": True}
+        decision = "blocked" if enforce and unresolved_worker else "observe"
+        return {"decision": decision, "route": "identity_unverified", "reason": UNKNOWN_ID, "visible": True}
     reason = ("No durable PM task is linked. Run pm-scaffold.py task start or resume before editing. "
               f"Use {_execution_options(execution)}.")
     if not targets:
@@ -372,7 +407,8 @@ def _arguments():
 
 def main() -> None:
     args = _arguments()
-    if hookguard.headless():
+    headless = hookguard.headless()
+    if headless and args.client != "opencode":
         return
     if args.client in {"claude", "cursor"} and os.environ.get("GROK_HOOK_EVENT"):
         return
@@ -382,12 +418,18 @@ def main() -> None:
         return
     if not isinstance(native, dict):
         return
+    if headless:
+        if native.get("hook_event_name") == "PrepareWorker":
+            print(json.dumps({"decision": "observe", "route": "headless"}))
+        return
     hookguard.capture(args.client, native, entry="task-tracking")
     payload = native_payload(args.client, native)
     policy = None
     store = None
     try:
         if not os.path.lexists(_config_path()):
+            if args.client == "opencode" and payload.get("hook_event_name") == "PrepareWorker":
+                print(json.dumps({"decision": "observe", "route": "policy_missing"}))
             if args.client == "agy" and native.get("hookEventName") == "PreToolUse":
                 print(json.dumps({"decision": "ask"}))
             return
@@ -415,7 +457,8 @@ def main() -> None:
             except (OSError, TaskError, sqlite3.Error, RuntimeError):
                 pass
     try:
-        _heartbeat(args.client, payload.get("hook_event_name"), result, args.enforce)
+        if payload.get("hook_event_name") not in WORKER_EVENTS:
+            _heartbeat(args.client, payload.get("hook_event_name"), result, args.enforce)
         if result["route"] == "unbound_checkpoint" and store is not None:
             execution = execution_for(args.client, payload)
             if execution is not None:

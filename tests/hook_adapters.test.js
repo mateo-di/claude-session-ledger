@@ -59,13 +59,13 @@ async function openCode(enforce = true) {
         return { ...sessions[sessionID], location: { directory: "/workspace" } }
       },
     },
-    tool: { hook },
+    tool: { hook, transform: callback => callback({ update: name => expect(name).toBe("subagent") }) },
     event: {
       async *subscribe({ signal }) {
         while (!signal.aborted) {
           const { event, done } = await new Promise(resolve => { send = resolve })
           yield event
-          done()
+          setImmediate(done)
         }
       },
     },
@@ -95,18 +95,19 @@ test("OpenCode emits one context and one checkpoint per user prompt, even when i
   expectCommands("opencode")
 })
 
-test("OpenCode starts each worker once with its root session and immediate parent", async () => {
+test("OpenCode verifies edit ancestry without inventing worker launches", async () => {
   const { hooks, close } = await openCode()
   for (const sessionID of ["child", "nested", "nested", "lost"]) {
     const call = hooks["execute.before"]({ sessionID, tool: "write", input: { path: "sample.txt" } })
     await expect(call).rejects.toThrow("Bind a task")
   }
-  expect(kinds()).toEqual(["SubagentStart", "PreToolUse", "SubagentStart", "PreToolUse", "PreToolUse", "PreToolUse"])
+  expect(kinds()).toEqual(["PreToolUse", "PreToolUse", "PreToolUse", "PreToolUse"])
   expect(requests[0]).toMatchObject({ session_id: "root", agent_id: "child", parent_agent_id: "root" })
-  for (const request of requests.slice(2, 5)) {
+  for (const request of requests.slice(1, 3)) {
     expect(request).toMatchObject({ session_id: "root", agent_id: "nested", parent_agent_id: "child" })
   }
-  expect(requests.at(-1)).toMatchObject({ session_id: "lost", parent_unknown: true })
+  expect(requests.at(-1)).toMatchObject({ session_id: "lost", parent_unknown: true, cwd: "/workspace" })
+  expect(requests.at(-1).agent_id).toBeUndefined()
   close()
   expectCommands("opencode")
 
