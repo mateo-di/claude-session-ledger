@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 
-const script = fileURLToPath(new URL("../../hooks/task-tracking.py", import.meta.url))
+const script = fileURLToPath(new URL("../../bin/pm-hook", import.meta.url))
 type Result = { decision?: string; reason?: string; context?: string; route?: string; launch_id?: string; enforcing?: boolean }
 type Session = { parentID?: string; fork?: object; location?: { directory?: string } }
 type Hook = "context" | "execute.before" | "event"
@@ -20,7 +20,7 @@ function captureNative(hook: Hook, event: unknown, session: Session | null): { n
 
 function evaluate(payload: object, enforce: boolean): Promise<Result> {
   return new Promise((resolve) => {
-    const args = ["-I", script, "--client", "opencode"]
+    const args = ["-IS", script, "--client", "opencode"]
     if (enforce) args.push("--enforce")
     const child = spawn("python3", args, { stdio: ["pipe", "pipe", "ignore"], timeout: 4000 })
     let output = ""
@@ -49,6 +49,8 @@ export default Plugin.define({
     const controller = new AbortController()
     const enforce = ctx.options.enforce === true
     type SessionID = Parameters<typeof ctx.session.get>[0]["sessionID"]
+    const lastPrompt = new Map<string, string>()
+    const active = new Set<string>()
     const parents = new Map<string, string | null | false>()
     const locations = new Map<string, string>()
 
@@ -73,7 +75,7 @@ export default Plugin.define({
         const seen = new Set([root])
         let ancestor = parentID
         while (ancestor) {
-          if (seen.has(ancestor)) throw new Error("Cyclic session parent")
+          if (seen.has(ancestor) || seen.size >= 32) throw new Error("Invalid parent chain")
           seen.add(ancestor)
           root = ancestor
           const parent = (await ctx.session.get({ sessionID: ancestor as SessionID })) as Session
@@ -140,10 +142,15 @@ export default Plugin.define({
     })
 
     await ctx.session.hook("context", async (event) => {
+      const prompt = event.messages.findLast(message => message.role === "user")
+      if (!prompt?.id || lastPrompt.get(event.sessionID) === prompt.id) return
+      lastPrompt.set(event.sessionID, prompt.id)
+      active.add(event.sessionID)
       const { session, identity } = await eventIdentity(event.sessionID)
       const result = await evaluate({
         ...identity,
         hook_event_name: "UserPromptSubmit",
+        prompt_id: prompt.id,
         ...captureNative("context", event, session),
       }, enforce)
       if (result.context) event.system.push({ type: "text", text: result.context })
@@ -181,11 +188,15 @@ export default Plugin.define({
             const id = String(event.data.sessionID)
             parents.delete(id)
             locations.delete(id)
+            active.delete(id)
+            lastPrompt.delete(id)
           } else if (event.type === "session.moved") {
             const id = String(event.data.sessionID)
             if (event.data.location.directory) locations.set(id, event.data.location.directory)
             else locations.delete(id)
-          } else if (event.type === "session.execution.succeeded") {
+          } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed"
+              || event.type === "session.execution.interrupted" || event.type === "session.idle") {
+            if (!active.delete(event.data.sessionID)) continue
             void checkpoint(event.data.sessionID, event).catch(() => {
               console.error("PM Task checkpoint could not be recorded.")
             })
