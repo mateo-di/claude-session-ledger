@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 
-const script = fileURLToPath(new URL("../../hooks/task-tracking.py", import.meta.url))
+const script = fileURLToPath(new URL("../../bin/pm-hook", import.meta.url))
 type Result = { decision?: string; reason?: string; context?: string }
 type Session = { parentID?: string; location?: { directory?: string } }
 type Hook = "context" | "execute.before" | "event"
@@ -20,7 +20,7 @@ function captureNative(hook: Hook, event: unknown, session: Session | null): { n
 
 function evaluate(payload: object, enforce: boolean): Promise<Result> {
   return new Promise((resolve) => {
-    const args = ["-I", script, "--client", "opencode"]
+    const args = ["-IS", script, "--client", "opencode"]
     if (enforce) args.push("--enforce")
     const child = spawn("python3", args, { stdio: ["pipe", "pipe", "ignore"], timeout: 4000 })
     let output = ""
@@ -49,17 +49,34 @@ export default Plugin.define({
     const controller = new AbortController()
     const enforce = ctx.options.enforce === true
     type SessionInput = Parameters<typeof ctx.session.get>[0]
+    const lastPrompt = new Map<string, string>()
+    const children = new Map<string, Promise<Result>>()
+    const active = new Set<string>()
     async function eventIdentity(sessionID: SessionInput["sessionID"]) {
       try {
         const session = (await ctx.session.get({ sessionID })) as Session
-        return {
-          session,
-          identity: {
-            session_id: String(sessionID),
-            cwd: session.location?.directory,
-            parent_unknown: Boolean(session.parentID),
-          },
+        const seen = new Set<string>([sessionID])
+        let root: string = sessionID
+        let parent = session.parentID
+        while (parent) {
+          if (seen.has(parent) || seen.size >= 32) throw new Error("Invalid parent chain")
+          seen.add(parent)
+          root = parent
+          parent = (await ctx.session.get({ sessionID: parent as SessionInput["sessionID"] })).parentID
         }
+        const identity = {
+          session_id: root,
+          cwd: session.location?.directory,
+          agent_id: session.parentID ? sessionID : undefined,
+          parent_agent_id: session.parentID,
+        }
+        if (session.parentID) {
+          if (!children.has(sessionID)) {
+            children.set(sessionID, evaluate({ ...identity, hook_event_name: "SubagentStart" }, enforce))
+          }
+          await children.get(sessionID)
+        }
+        return { session, identity }
       } catch {
         return {
           session: null,
@@ -69,10 +86,15 @@ export default Plugin.define({
     }
 
     await ctx.session.hook("context", async (event) => {
+      const prompt = event.messages.findLast(message => message.role === "user")
+      if (!prompt?.id || lastPrompt.get(event.sessionID) === prompt.id) return
+      lastPrompt.set(event.sessionID, prompt.id)
+      active.add(event.sessionID)
       const { session, identity } = await eventIdentity(event.sessionID)
       const result = await evaluate({
         ...identity,
         hook_event_name: "UserPromptSubmit",
+        prompt_id: prompt.id,
         ...captureNative("context", event, session),
       }, enforce)
       if (result.context) event.system.push({ type: "text", text: result.context })
@@ -92,8 +114,17 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
-          if (event.type !== "session.execution.succeeded") continue
-          const { session, identity } = await eventIdentity(event.data.sessionID)
+          if (event.type === "session.deleted") {
+            lastPrompt.delete(event.data.sessionID)
+            children.delete(event.data.sessionID)
+            active.delete(event.data.sessionID)
+            continue
+          }
+          if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed"
+              && event.type !== "session.execution.interrupted" && event.type !== "session.idle") continue
+          const id = event.data.sessionID
+          if (!active.delete(id)) continue
+          const { session, identity } = await eventIdentity(id)
           await evaluate({
             ...identity,
             hook_event_name: "Stop",

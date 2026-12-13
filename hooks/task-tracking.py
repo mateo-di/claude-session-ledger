@@ -52,7 +52,7 @@ NATIVE_WRITES = {
     "omp": ({"edit", "write", "ast_edit"}, ("path", "file_path", "_path")),
     "opencode": ({"edit", "write"}, ("filePath", "path", "file_path")),
     "pi": ({"edit", "write"}, ("path",)),
-    "qwen": ({"write_file", "replace", "edit_file"}, ("file_path", "path")),
+    "qwen": ({"write_file", "replace", "edit_file", "edit"}, ("file_path", "path")),
 }
 
 
@@ -165,7 +165,7 @@ def _outcome(client: str, value: dict, enforce: bool, native: dict) -> dict:
     if client == "copilot":
         if value.get("decision") == "blocked" and enforce:
             return {"permissionDecision": "deny", "permissionDecisionReason": reason}
-        return {"additionalContext": context} if context and value["event"] == "SessionStart" else {}
+        return {"additionalContext": context} if context and value["event"] in CONTEXT_EVENTS else {}
     if value.get("decision") == "blocked" and enforce:
         if client in {"agy", "gemini", "grok"}:
             return {"decision": "deny", "reason": reason}
@@ -242,7 +242,9 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         return {"decision": "observe", "route": "opaque"}
     parent = None
     if kind == "SubagentStart" and execution and execution.execution_id != execution.session_id:
-        parent_id = event.get("parent_agent_id") or execution.session_id
+        parent_id = event.get("parent_agent_id")
+        if parent_id is None:
+            parent_id = execution.session_id
         if _identifier(parent_id):
             parent = Execution(client, execution.session_id, parent_id)
     # Resolve the bound project's current route before checking the stored destination and context.
@@ -296,7 +298,11 @@ def evaluate(client: str, event: dict, policy: TaskPolicy, store: TaskStore, ena
         if not (parent and execution and previous):
             return {"decision": "observe", "route": "worker_unbound"}
         try:
-            store.inherit(execution, parent, expected_reference=previous["task_key"], **launch.store_args())
+            store.inherit(
+                execution, parent, expected_reference=previous["task_key"],
+                require_unambiguous=client == "codex" and event.get("parent_agent_id") is None,
+                **launch.store_args(),
+            )
         except TaskError:
             return {"decision": "observe", "route": "worker_unbound"}
         return {"decision": "observe", "route": "worker_launch"}

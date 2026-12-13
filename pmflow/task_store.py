@@ -311,15 +311,16 @@ class TaskStore:
 
     def inherit(
         self, worker: Execution, parent: Execution, *, profile: str, destination: str, scope: str,
-        context_id: str, expected_reference: str | None = None,
+        context_id: str, expected_reference: str | None = None, require_unambiguous: bool = False,
     ) -> dict:
         with self.transaction(write=True) as db:
             return self._inherit(db, worker, parent, profile=profile, destination=destination, scope=scope,
-                                 context_id=context_id, expected_reference=expected_reference)
+                                 context_id=context_id, expected_reference=expected_reference,
+                                 require_unambiguous=require_unambiguous)
 
     def _inherit(
         self, db: sqlite3.Connection, worker: Execution, parent: Execution, *, profile: str, destination: str,
-        scope: str, context_id: str, expected_reference: str | None = None,
+        scope: str, context_id: str, expected_reference: str | None = None, require_unambiguous: bool = False,
     ) -> dict:
         if worker == parent:
             raise TaskError("invalid_execution", "Worker and parent execution must be different.")
@@ -330,6 +331,12 @@ class TaskStore:
             raise TaskError("stale_binding", "Parent was bound under a different task policy.")
         if expected_reference and expected_reference not in (task["id"], task["task_key"]):
             raise TaskError("stale_binding", "Parent task changed before worker launch.")
+        if require_unambiguous and db.execute(
+            """SELECT 1 FROM task_bindings WHERE profile=? AND client=? AND session_id=?
+               AND frozen=1 AND task_id!=? LIMIT 1""",
+            (profile, parent.client, parent.session_id, task["id"]),
+        ).fetchone():
+            raise TaskError("ambiguous_parent", "Workers in this session are bound to another task.")
         result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen")}
         self._bind(db, result, worker, context_id, frozen=True)
         # A duplicate launch keeps the revision the worker first saw, so a stale worker stays stale.
