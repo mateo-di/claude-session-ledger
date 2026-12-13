@@ -130,18 +130,27 @@ class TaskHooksTest(unittest.TestCase):
             "tool_name": "apply_patch", "tool_input": "*** Begin Patch\n*** Add File: safe.txt\n+ok\n*** End Patch",
         })
 
-        def invoke(*args):
+        def invoke(*args, hook=HOOK):
+            flags = "-IS" if hook == DISPATCHER else "-I"
             return subprocess.run(
-                [sys.executable, "-I", "-X", "importtime", str(HOOK), *args],
+                [sys.executable, flags, "-X", "importtime", str(hook), *args],
                 input=payload, env=self.env, cwd=self.repo, capture_output=True, text=True, check=False, timeout=5,
             )
 
         direct = invoke("--client", "codex", "--enforce")
         self.assertEqual(direct.returncode, 0, direct.stderr)
         self.assertTrue(self.denied(json.loads(direct.stdout)))
-        modules = {line.rsplit("|", 1)[-1].strip() for line in direct.stderr.splitlines()}
-        self.assertIn("pmflow.task_policy", modules)
-        self.assertFalse({"argparse", "dataclasses", "pmflow.task_cli", "uuid"} & modules)
+        dispatched = invoke("--client", "codex", "--enforce", hook=DISPATCHER)
+        self.assertEqual(dispatched.returncode, 0, dispatched.stderr)
+        self.assertEqual(dispatched.stdout, direct.stdout)
+        for hook, result in ((HOOK, direct), (DISPATCHER, dispatched)):
+            with self.subTest(hook=hook.name):
+                modules = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines()}
+                self.assertIn("pmflow.task_policy", modules)
+                unwanted = {"argparse", "dataclasses", "pmflow.task_cli", "uuid"}
+                if hook == DISPATCHER:
+                    unwanted.update({"pkgutil", "secrets", "random", "hmac"})
+                self.assertFalse(unwanted & modules)
         fallback = invoke("--enforce", "--client=codex")
         self.assertEqual(fallback.returncode, 0, fallback.stderr)
         self.assertEqual(fallback.stdout, direct.stdout)

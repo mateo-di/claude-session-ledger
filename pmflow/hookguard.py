@@ -24,11 +24,9 @@ short enum words.
 """
 
 import hashlib
-import hmac
 import json
 import os
 import re
-import secrets
 import stat
 import time
 from datetime import datetime, timezone
@@ -114,6 +112,8 @@ def _keep(key: object, value: str, zone: str, salt: bytes) -> str | None:
     if zone == INPUT:
         return None
     if _identifier_key(key):
+        import hmac
+
         digest = hmac.new(salt, value.encode("utf-8", "surrogatepass"), hashlib.sha256)
         return "id-" + digest.hexdigest()[:12]
     if key in _ENUM_KEYS and _valid_enum(value):
@@ -168,7 +168,8 @@ def _load_salt(directory: str) -> bytes:
     try:
         return _read_salt(path)
     except FileNotFoundError:
-        pass
+        import secrets
+
     temp = os.path.join(directory, f"{SALT_NAME}.{time.time_ns()}-{os.getpid()}")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:

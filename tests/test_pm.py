@@ -10,6 +10,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -331,6 +332,40 @@ class TestState(unittest.TestCase):
             data["a"] = 2
         self.assertEqual({"a": 2}, self.read())
         self.assertEqual({state.STATE_NAME}, {p.name for p in self.proj.iterdir()})
+
+    def test_atomic_write_is_private_and_preserves_existing_permissions(self):
+        path = self.proj / "heartbeat.json"
+        state.write_json(path, {"a": 1})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        path.chmod(0o640)
+        state.write_json(path, {"a": 2})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_temp_collision_does_not_follow_or_unlink_an_existing_symlink(self):
+        victim = self.proj / "other"
+        victim.write_text("untouched")
+        collision = self.proj / f".pm-{bytes(16).hex()}.tmp"
+        collision.symlink_to(victim)
+        with patch("os.urandom", side_effect=[bytes(16), b"x" * 16]) as random_bytes:
+            state.write_json(self.proj / state.STATE_NAME, {"a": 2})
+        self.assertEqual(random_bytes.call_count, 2)
+        random_bytes.assert_called_with(16)
+        with patch("os.urandom", return_value=bytes(16)), self.assertRaises(FileExistsError):
+            state.write_json(self.proj / state.STATE_NAME, {"a": 3})
+        self.assertEqual({"a": 2}, self.read())
+        self.assertTrue(collision.is_symlink())
+        self.assertEqual("untouched", victim.read_text())
+
+    def test_atomic_write_failure_keeps_original_and_removes_temp(self):
+        for operation in ("fdopen", "fsync", "fchmod", "replace"):
+            with (
+                self.subTest(operation=operation),
+                patch.object(os, operation, side_effect=OSError("failed")),
+                self.assertRaisesRegex(OSError, "failed"),
+            ):
+                state.write_json(self.proj / state.STATE_NAME, {"a": 2})
+            self.assertEqual({"a": 1}, self.read())
+            self.assertEqual([state.STATE_NAME], [p.name for p in self.proj.iterdir()])
 
     def test_skip_does_not_write(self):
         with state.update(self.proj) as data:
