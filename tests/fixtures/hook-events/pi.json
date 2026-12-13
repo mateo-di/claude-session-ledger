@@ -1,0 +1,198 @@
+[
+  {
+    "client": "pi",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "SessionStart",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {"event": {"type": "session_start", "reason": "startup"}}
+    }
+  },
+  {
+    "client": "pi",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "UserPromptSubmit",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {
+        "event": {
+          "messageType": "<redacted 4 chars>",
+          "prompt": "<redacted 79 chars>",
+          "type": "before_agent_start",
+          "systemPrompt": "<redacted 1980 chars>",
+          "systemPromptOptions": {
+            "selectedTools": ["<redacted 4 chars>"],
+            "hiddenTools": [],
+            "toolSnippets": {"edit": "<redacted 98 chars>"},
+            "toolGuidelines": {"edit": ["<redacted 74 chars>", "<redacted 175 chars>"]},
+            "promptGuidelines": [],
+            "appendSystemPrompt": "<redacted 0 chars>",
+            "sections": {},
+            "model": {"id": "id-2", "name": "pm-local", "provider": "<redacted 6 chars>"},
+            "cwd": "/workspace",
+            "contextFiles": [],
+            "skills": []
+          }
+        }
+      }
+    }
+  },
+  {
+    "client": "pi",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "PreToolUse",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "tool_name": "edit",
+      "tool_input": {
+        "path": "sample.txt",
+        "edits": [{"oldText": "<redacted 18 chars>", "newText": "<redacted 17 chars>"}]
+      },
+      "native": {
+        "event": {
+          "type": "tool_call",
+          "toolName": "edit",
+          "toolCallId": "id-3",
+          "input": {
+            "path": "sample.txt",
+            "edits": [{"oldText": "<redacted 18 chars>", "newText": "<redacted 17 chars>"}]
+          }
+        }
+      }
+    }
+  },
+  {
+    "client": "pi",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "Stop",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {
+        "event": {
+          "type": "agent_end",
+          "messages": [
+            {
+              "role": "<redacted 6 chars>",
+              "content": "<redacted 0 chars>",
+              "sections": {
+                "preamble": "<redacted 126 chars>",
+                "tools": "<redacted 159 chars>",
+                "rules": "<redacted 352 chars>",
+                "docs": "<redacted 1209 chars>",
+                "model": "<redacted 74 chars>",
+                "cwd": "<redacted 50 chars>"
+              },
+              "timestamp": 1003,
+              "toolsAdded": [
+                {
+                  "name": "edit",
+                  "description": "<redacted 326 chars>",
+                  "parameters": {
+                    "type": "object",
+                    "required": ["<redacted 4 chars>", "<redacted 5 chars>"],
+                    "properties": {
+                      "path": {"type": "string", "description": "<redacted 47 chars>"},
+                      "edits": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "required": ["<redacted 7 chars>", "<redacted 7 chars>"],
+                          "properties": {
+                            "oldText": {"type": "string", "description": "<redacted 149 chars>"},
+                            "newText": {"type": "string", "description": "<redacted 40 chars>"}
+                          }
+                        },
+                        "description": "<redacted 232 chars>"
+                      }
+                    }
+                  },
+                  "constrainedSampling": {"type": "json_schema", "strict": "<redacted 6 chars>"}
+                }
+              ]
+            },
+            {
+              "role": "<redacted 4 chars>",
+              "content": [{"type": "text", "text": "<redacted 79 chars>"}],
+              "timestamp": 1000
+            },
+            {
+              "role": "<redacted 9 chars>",
+              "content": [
+                {
+                  "type": "toolCall",
+                  "id": "id-3",
+                  "name": "edit",
+                  "arguments": {
+                    "path": "sample.txt",
+                    "oldText": "<redacted 18 chars>",
+                    "newText": "<redacted 17 chars>"
+                  }
+                }
+              ],
+              "api": "<redacted 18 chars>",
+              "provider": "<redacted 6 chars>",
+              "model": "<redacted 8 chars>",
+              "usage": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 0,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+              },
+              "stopReason": "<redacted 7 chars>",
+              "timestamp": 1072,
+              "responseId": "id-4",
+              "rawStopReason": "<redacted 10 chars>",
+              "durationMs": 225,
+              "thinkingLevel": "<redacted 3 chars>"
+            },
+            {
+              "role": "<redacted 10 chars>",
+              "toolCallId": "id-3",
+              "toolName": "edit",
+              "content": [{"type": "text", "text": "<redacted 47 chars>"}],
+              "details": {
+                "diff": "<redacted 42 chars>",
+                "patch": "<redacted 85 chars>",
+                "firstChangedLine": 1
+              },
+              "isError": false,
+              "durationMs": 17,
+              "timestamp": 1714
+            },
+            {
+              "role": "<redacted 9 chars>",
+              "content": [{"type": "text", "text": "<redacted 10 chars>"}],
+              "api": "<redacted 18 chars>",
+              "provider": "<redacted 6 chars>",
+              "model": "<redacted 8 chars>",
+              "usage": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 0,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+              },
+              "stopReason": "<redacted 4 chars>",
+              "timestamp": 1722,
+              "responseId": "id-4",
+              "rawStopReason": "<redacted 4 chars>",
+              "durationMs": 13,
+              "thinkingLevel": "<redacted 3 chars>"
+            }
+          ]
+        }
+      }
+    }
+  }
+]
