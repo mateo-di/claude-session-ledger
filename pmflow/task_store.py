@@ -382,7 +382,7 @@ class TaskStore:
             raise TaskError("stale_binding", "Parent task changed before worker launch.")
         if require_unambiguous and db.execute(
             """SELECT 1 FROM task_bindings WHERE profile=? AND client=? AND session_id=?
-               AND frozen=1 AND task_id!=? LIMIT 1""",
+               AND task_id!=? LIMIT 1""",
             (profile, parent.client, parent.session_id, task["id"]),
         ).fetchone():
             raise TaskError("ambiguous_parent", "Workers in this session are bound to another task.")

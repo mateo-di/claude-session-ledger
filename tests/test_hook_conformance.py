@@ -130,6 +130,23 @@ class HookConformanceTest(unittest.TestCase):
             worker = binding(agent)
             self.assertEqual((worker["task_key"], worker["frozen"]), (expected, 1))
 
+    def test_codex_missing_parent_considers_explicitly_resumed_workers(self):
+        first = self.gate.capture("codex")
+        worker = Execution("codex", "fixture-session", "worker")
+        self.gate.store.resume(first, execution=worker, **self.gate.context.store_args())
+        destination = self.gate.context.destination
+        _, binding = self.gate.store.hook_state(destination, worker)
+        self.assertEqual((binding["task_key"], binding["frozen"]), (first, 0))
+        self.gate.capture("codex", "New objective")
+
+        launch = {"session_id": "fixture-session", "hook_event_name": "SubagentStart", "agent_id": "nested"}
+        nested = Execution("codex", "fixture-session", "nested")
+        self.replay("codex", launch, "observe", "worker_unbound")
+        self.assertIsNone(self.gate.store.hook_state(destination, nested)[1])
+        self.replay("codex", {**launch, "parent_agent_id": "worker"}, "observe", "worker_launch")
+        _, binding = self.gate.store.hook_state(destination, nested)
+        self.assertEqual((binding["task_key"], binding["frozen"]), (first, 1))
+
     def test_nested_worker_inherits_the_immediate_parents_original_task(self):
         for client in ("codex", "copilot", "omp"):
             with self.subTest(client=client):
