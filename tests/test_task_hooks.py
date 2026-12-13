@@ -5,11 +5,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from pmflow.task_cli import _hook_observations
 from pmflow.task_policy import TaskPolicy
 from pmflow.task_store import Execution, TaskStore
 
 HOOK = Path(__file__).resolve().parents[1] / "hooks" / "task-tracking.py"
+DISPATCHER = HOOK.parents[1] / "bin" / "pm-hook"
 
 
 class TaskHooksTest(unittest.TestCase):
@@ -60,8 +63,8 @@ class TaskHooksTest(unittest.TestCase):
                    "tool_name": tool, "tool_input": inputs, **overrides}
         return self.run_payload(client, payload, enforce=enforce)
 
-    def run_raw(self, client, payload, *, enforce=True, env=None):
-        argv = [sys.executable, "-I", str(HOOK), "--client", client]
+    def run_raw(self, client, payload, *, enforce=True, env=None, hook=HOOK):
+        argv = [sys.executable, "-I", str(hook), "--client", client]
         if enforce:
             argv.append("--enforce")
         return subprocess.run(
@@ -157,6 +160,49 @@ class TaskHooksTest(unittest.TestCase):
                 ))
                 self.assertFalse(self.denied(self.run_hook(client)))
 
+    def test_dispatcher_matches_native_responses_without_starting_the_claude_journal(self):
+        for client, tool, args in (
+            ("claude", "Write", {"file_path": "safe.txt"}),
+            ("codex", "apply_patch", {"command": "*** Begin Patch\n*** Add File: safe.txt\n+ok\n*** End Patch"}),
+            ("opencode", "write", {"path": "safe.txt"}),
+        ):
+            with self.subTest(client=client):
+                common = {"cwd": str(self.repo), "session_id": "fixture-session"}
+                start = {**common, "hook_event_name": "SessionStart"}
+                edit = {**common, "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": args}
+                for payload in (start, edit):
+                    expected = self.run_payload(client, payload)
+                    result = self.run_raw(client, payload, hook=DISPATCHER)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), expected)
+                self.assertTrue(self.denied(expected))
+                self.capture(client, f"Task for {client}")
+                result = self.run_raw(client, edit, hook=DISPATCHER)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), self.run_payload(client, edit))
+                self.assertFalse(self.denied(json.loads(result.stdout)))
+        self.assertFalse((self.data / "claims").exists())
+        self.assertFalse((self.data / "queue").exists())
+
+    def test_lifecycle_heartbeats_are_readable_in_diagnostics(self):
+        common = {"cwd": str(self.repo), "session_id": "fixture-session"}
+        cases = (
+            ("PostToolUse", {"tool_name": "Bash", "tool_input": {"command": "pwd"}}, "lifecycle"),
+            ("SubagentStop", {"agent_id": "child"}, "lifecycle"),
+            ("PreCompact", {}, "lifecycle"),
+            ("SessionEnd", {}, "unbound_checkpoint"),
+        )
+        for name, fields, route in cases:
+            with self.subTest(event=name):
+                payload = {**common, **fields, "hook_event_name": name}
+                result = self.run_raw("codex", payload, hook=DISPATCHER)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {})
+                with patch.dict(os.environ, {"PM_FLOW_DATA": str(self.data)}):
+                    observation = _hook_observations("enforce")["codex"]
+                self.assertEqual(observation["status"], "observed")
+                self.assertEqual((observation["event"], observation["route"]), (name, route))
+
     def test_additional_native_hooks_gate_edits_and_report_checkpoints(self):
         session = "fixture-session"
         common = {"session_id": session, "cwd": str(self.repo)}
@@ -235,7 +281,8 @@ class TaskHooksTest(unittest.TestCase):
 
                 self.run_payload(client, stop_payload)
                 observation = json.loads(heartbeat.read_text())
-                self.assertEqual((observation["event"], observation["route"]), ("Stop", "checkpoint"))
+                expected_event = "SessionEnd" if client in {"copilot", "qwen", "grok"} else "Stop"
+                self.assertEqual((observation["event"], observation["route"]), (expected_event, "checkpoint"))
 
     def test_worker_keeps_its_original_task_after_the_parent_switches_tasks(self):
         first = self.capture("claude")

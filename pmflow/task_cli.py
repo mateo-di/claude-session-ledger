@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from pmflow import paths
+from pmflow.hook_event import KINDS
 from pmflow.task_policy import (
     HOOK_CLIENTS,
     IDENTIFIER,
@@ -23,11 +24,11 @@ from pmflow.task_store import STATES, UPDATE_FIELDS, Execution, TaskError, TaskS
 CLOSE_EXAMPLE = '{"v":1,"id":"close-1","kind":"close","task":"PM-1","evidence":"Tests passed"}'
 CLIENTS = (*HOOK_CLIENTS, "herdr")
 VIEWS = ("all", "open", "followup", "recent_done", *STATES)
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "SubagentStart", "Stop")
+HOOK_EVENTS = tuple(KINDS)
 HOOK_ROUTES = (
     "unsupported", "unknown_context", "changed_context", "category_required", "outside_scope",
     "worker_unbound", "worker_launch", "bound", "unbound", "checkpoint", "unbound_checkpoint",
-    "opaque", "identity_unverified", "native_edit", "unavailable",
+    "opaque", "identity_unverified", "native_edit", "unavailable", "lifecycle",
 )
 
 
