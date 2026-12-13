@@ -64,6 +64,13 @@ ORIGINS = """CREATE TABLE IF NOT EXISTS task_origins (
 )"""
 
 
+WORKER_LAUNCHES = """CREATE TABLE IF NOT EXISTS task_worker_launches (
+    id TEXT PRIMARY KEY, profile TEXT NOT NULL, client TEXT NOT NULL, session_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+    context_id TEXT NOT NULL
+)"""
+
+
 class TaskError(Exception):
     def __init__(self, code: str, message: str, details: list[str] | None = None) -> None:
         super().__init__(message)
@@ -311,34 +318,77 @@ class TaskStore:
 
     def inherit(
         self, worker: Execution, parent: Execution, *, profile: str, destination: str, scope: str,
-        context_id: str, expected_reference: str | None = None,
+        context_id: str, expected_reference: str | None = None, launch_id: str | None = None,
     ) -> dict:
         with self.transaction(write=True) as db:
-            return self._inherit(db, worker, parent, profile=profile, destination=destination, scope=scope,
-                                 context_id=context_id, expected_reference=expected_reference)
+            return self._inherit(
+                db, worker, parent, profile=profile, destination=destination, scope=scope,
+                context_id=context_id, expected_reference=expected_reference, launch_id=launch_id,
+            )
+
+    def prepare_worker_launch(
+        self, parent: Execution, *, profile: str, destination: str, scope: str, context_id: str,
+    ) -> str:
+        with self.transaction(write=True) as db:
+            task = self._bound(db, parent, profile)
+            if task is None or (task["destination"], task["scope"], task["context_id"]) != (destination, scope, context_id):
+                raise TaskError("stale_binding", "Parent authorization changed before worker launch.")
+            launch_id = _new_id()
+            db.execute(WORKER_LAUNCHES)
+            db.execute("INSERT INTO task_worker_launches VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (
+                launch_id, profile, parent.client, parent.session_id, parent.execution_id, task["id"],
+                task["revision"], context_id,
+            ))
+            return launch_id
+
+    @staticmethod
+    def _worker_launch(db: sqlite3.Connection, launch_id: str, parent: Execution, profile: str) -> sqlite3.Row | None:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='task_worker_launches'").fetchone():
+            return None
+        return db.execute(
+            """SELECT t.*, l.revision AS launch_revision, l.context_id FROM task_worker_launches l
+               JOIN tasks t ON t.id=l.task_id WHERE l.id=? AND l.profile=? AND l.client=?
+               AND l.session_id=? AND l.execution_id=?""",
+            (launch_id, profile, parent.client, parent.session_id, parent.execution_id),
+        ).fetchone()
+
+    def worker_launch(self, launch_id: str, parent: Execution, profile: str) -> dict | None:
+        with self.transaction() as db:
+            row = self._worker_launch(db, launch_id, parent, profile)
+            return dict(row) if row is not None else None
+
+    def cancel_worker_launch(self, launch_id: str, parent: Execution, profile: str) -> None:
+        with self.transaction(write=True) as db:
+            if self._worker_launch(db, launch_id, parent, profile) is not None:
+                db.execute("DELETE FROM task_worker_launches WHERE id=?", (launch_id,))
 
     def _inherit(
         self, db: sqlite3.Connection, worker: Execution, parent: Execution, *, profile: str, destination: str,
-        scope: str, context_id: str, expected_reference: str | None = None,
+        scope: str, context_id: str, expected_reference: str | None = None, launch_id: str | None = None,
     ) -> dict:
         if worker == parent:
             raise TaskError("invalid_execution", "Worker and parent execution must be different.")
-        task = self._bound(db, parent, profile)
+        task = self._worker_launch(db, launch_id, parent, profile) if launch_id else self._bound(db, parent, profile)
         if task is None or (task["destination"], task["scope"]) != (destination, scope):
-            raise TaskError("missing_binding", "Parent has no task in this scope.")
+            raise TaskError("missing_binding", "No authorized worker launch in this scope.")
+        if launch_id and task["context_id"] != context_id:
+            raise TaskError("stale_binding", "The worker launch context changed.")
         if task["context_id"].partition(":")[0] != context_id.partition(":")[0]:
             raise TaskError("stale_binding", "Parent was bound under a different task policy.")
         if expected_reference and expected_reference not in (task["id"], task["task_key"]):
             raise TaskError("stale_binding", "Parent task changed before worker launch.")
-        result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen")}
+        result = {key: value for key, value in dict(task).items() if key not in ("context_id", "frozen", "launch_revision")}
         self._bind(db, result, worker, context_id, frozen=True)
         # A duplicate launch keeps the revision the worker first saw, so a stale worker stays stale.
         db.execute(ORIGINS)
         db.execute(
             """INSERT INTO task_origins VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(profile,client,session_id,execution_id)
                DO UPDATE SET task_id=excluded.task_id, revision=excluded.revision WHERE task_id!=excluded.task_id""",
-            (profile, worker.client, worker.session_id, worker.execution_id, result["id"], result["revision"]),
+            (profile, worker.client, worker.session_id, worker.execution_id, result["id"],
+             task["launch_revision"] if launch_id else task["revision"]),
         )
+        if launch_id:
+            db.execute("DELETE FROM task_worker_launches WHERE id=?", (launch_id,))
         return result
 
     @staticmethod
