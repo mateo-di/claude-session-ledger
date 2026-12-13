@@ -7,7 +7,6 @@ readers never see a truncated file.
 import fcntl
 import json
 import os
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -47,15 +46,29 @@ def write_json(path: Path, data: dict) -> None:
 
 def write_text(path: Path, text: str) -> None:
     """Write a temp file in the same directory, fsync, then os.replace: readers never see a partial file."""
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    path = Path(path).absolute()
+    # Keep tempfile and shutil off the hook startup path. Only clean up a name we created.
+    for _ in range(8):
+        tmp = path.parent / f".pm-{os.urandom(16).hex()}.tmp"
+        if tmp == path:
+            continue
+        try:
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError("Could not reserve a temporary state file")
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        if path.exists():
-            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        try:
+            with os.fdopen(fd, "w", closefd=False) as f:
+                f.write(text)
+                f.flush()
+                os.fsync(fd)
+            if path.exists():
+                os.fchmod(fd, path.stat().st_mode & 0o7777)
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
     except BaseException:
         try:
