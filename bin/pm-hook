@@ -134,9 +134,14 @@ def _record(where: str, exc: BaseException) -> None:
 
 def main() -> None:
     if len(sys.argv) > 1:
-        from runpy import run_path
+        from importlib.util import module_from_spec, spec_from_file_location
 
-        run_path(str(Path(__file__).resolve().parents[1] / "hooks" / "task-tracking.py"), run_name="__main__")
+        # Load the fixed local entry point through Python's bytecode cache.
+        path = Path(__file__).resolve().parents[1] / "hooks" / "task-tracking.py"
+        spec = spec_from_file_location("pm_task_tracking", path)
+        hook = module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        hook.main()
         return
     if hookguard.headless():
         return
