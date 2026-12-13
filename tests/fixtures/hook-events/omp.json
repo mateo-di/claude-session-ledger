@@ -1,0 +1,275 @@
+[
+  {
+    "client": "omp",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "SessionStart",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {
+        "event": {"type": "session_start"},
+        "agent": {"kind": "main", "id": "id-2", "name": "main", "depth": 0}
+      }
+    }
+  },
+  {
+    "client": "omp",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "UserPromptSubmit",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {
+        "event": {
+          "type": "before_agent_start",
+          "reason": "prompt",
+          "prompt": "<redacted 166 chars>",
+          "systemPrompt": ["<redacted 9410 chars>", "<redacted 683 chars>"]
+        },
+        "agent": {"kind": "main", "id": "id-2", "name": "main", "depth": 0}
+      }
+    }
+  },
+  {
+    "client": "omp",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "PreToolUse",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "tool_name": "write",
+      "tool_input": {"path": "sample.txt", "content": "<redacted 20 chars>"},
+      "native": {
+        "event": {
+          "type": "tool_call",
+          "toolName": "write",
+          "toolCallId": "id-3",
+          "input": {"path": "sample.txt", "content": "<redacted 20 chars>"}
+        },
+        "agent": {"kind": "main", "id": "id-2", "name": "main", "depth": 0}
+      }
+    }
+  },
+  {
+    "client": "omp",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "PreToolUse",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "tool_name": "edit",
+      "tool_input": {"input": "<redacted 53 chars>", "path": "sample.txt", "paths": ["sample.txt"]},
+      "native": {
+        "event": {
+          "type": "tool_call",
+          "toolName": "edit",
+          "toolCallId": "id-4",
+          "input": {"input": "<redacted 53 chars>", "path": "sample.txt", "paths": ["sample.txt"]}
+        },
+        "agent": {"kind": "main", "id": "id-2", "name": "main", "depth": 0}
+      }
+    }
+  },
+  {
+    "client": "omp",
+    "entry": "task-tracking",
+    "payload": {
+      "hook_event_name": "Stop",
+      "cwd": "/workspace",
+      "session_id": "id-1",
+      "is_subagent": false,
+      "native": {
+        "event": {
+          "type": "agent_end",
+          "messages": [
+            {
+              "role": "<redacted 4 chars>",
+              "content": [{"type": "text", "text": "<redacted 166 chars>"}],
+              "attribution": "<redacted 4 chars>",
+              "timestamp": 1000
+            },
+            {
+              "role": "<redacted 6 chars>",
+              "customType": "<redacted 27 chars>",
+              "content": "<redacted 341 chars>",
+              "display": false,
+              "attribution": "<redacted 4 chars>",
+              "timestamp": 1413
+            },
+            {
+              "role": "<redacted 9 chars>",
+              "content": [
+                {
+                  "type": "thinking",
+                  "thinking": "<redacted 486 chars>",
+                  "thinkingSignature": "<redacted 1652 chars>",
+                  "duration": 0
+                },
+                {
+                  "type": "toolCall",
+                  "id": "id-3",
+                  "name": "write",
+                  "arguments": {"path": "sample.txt", "content": "<redacted 20 chars>"}
+                }
+              ],
+              "api": "<redacted 18 chars>",
+              "provider": "<redacted 14 chars>",
+              "model": "<redacted 16 chars>",
+              "usage": {
+                "input": 4,
+                "output": 262,
+                "cacheRead": 0,
+                "cacheWrite": 6380,
+                "totalTokens": 6646,
+                "cost": {
+                  "input": 0.0,
+                  "output": 0.0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0.0,
+                  "total": 0.0
+                },
+                "cttl": {"ephemeral5m": 6380},
+                "aiu": {
+                  "nano": 0,
+                  "nanoByType": {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
+                },
+                "reasoningTokens": 178
+              },
+              "stopReason": "<redacted 7 chars>",
+              "timestamp": 1494,
+              "responseId": "id-5",
+              "duration": 0.0,
+              "ttft": 0.0,
+              "credentialId": "id-6",
+              "completedAt": 5778,
+              "contextSnapshot": {
+                "promptTokens": 6384,
+                "nonMessageTokens": 5634,
+                "toolSchemaTokens": 1883,
+                "compactionEpoch": 0
+              }
+            },
+            {
+              "role": "<redacted 10 chars>",
+              "toolCallId": "id-3",
+              "toolName": "write",
+              "content": [{"type": "text", "text": "<redacted 55 chars>"}],
+              "details": {"resolvedPath": "/workspace/sample.txt"},
+              "isError": false,
+              "timestamp": 5851
+            },
+            {
+              "role": "<redacted 9 chars>",
+              "content": [
+                {
+                  "type": "toolCall",
+                  "id": "id-4",
+                  "name": "edit",
+                  "arguments": {"input": "<redacted 53 chars>"}
+                }
+              ],
+              "api": "<redacted 18 chars>",
+              "provider": "<redacted 14 chars>",
+              "model": "<redacted 16 chars>",
+              "usage": {
+                "input": 2,
+                "output": 83,
+                "cacheRead": 6380,
+                "cacheWrite": 297,
+                "totalTokens": 6762,
+                "cost": {
+                  "input": 0.0,
+                  "output": 0.0,
+                  "cacheRead": 0.0,
+                  "cacheWrite": 0.0,
+                  "total": 0.0
+                },
+                "cttl": {"ephemeral5m": 297},
+                "aiu": {
+                  "nano": 0,
+                  "nanoByType": {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
+                },
+                "reasoningTokens": 0
+              },
+              "stopReason": "<redacted 7 chars>",
+              "timestamp": 5890,
+              "responseId": "id-7",
+              "duration": 0.0,
+              "ttft": 0.0,
+              "credentialId": "id-6",
+              "completedAt": 7237,
+              "contextSnapshot": {
+                "promptTokens": 6679,
+                "nonMessageTokens": 5634,
+                "toolSchemaTokens": 1883,
+                "compactionEpoch": 0
+              }
+            },
+            {
+              "role": "<redacted 10 chars>",
+              "toolCallId": "id-4",
+              "toolName": "edit",
+              "content": [{"type": "text", "text": "<redacted 43 chars>"}],
+              "details": {
+                "diff": "<redacted 51 chars>",
+                "firstChangedLine": 1,
+                "op": "<redacted 6 chars>",
+                "path": "/workspace/sample.txt",
+                "oldText": "<redacted 20 chars>",
+                "newText": "<redacted 26 chars>"
+              },
+              "isError": false,
+              "timestamp": 7247
+            },
+            {
+              "role": "<redacted 9 chars>",
+              "content": [{"type": "text", "text": "<redacted 266 chars>"}],
+              "api": "<redacted 18 chars>",
+              "provider": "<redacted 14 chars>",
+              "model": "<redacted 16 chars>",
+              "usage": {
+                "input": 2,
+                "output": 96,
+                "cacheRead": 6677,
+                "cacheWrite": 118,
+                "totalTokens": 6893,
+                "cost": {
+                  "input": 0.0,
+                  "output": 0.0,
+                  "cacheRead": 0.0,
+                  "cacheWrite": 0.0,
+                  "total": 0.0
+                },
+                "cttl": {"ephemeral5m": 118},
+                "aiu": {
+                  "nano": 0,
+                  "nanoByType": {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
+                },
+                "reasoningTokens": 0
+              },
+              "stopReason": "<redacted 4 chars>",
+              "timestamp": 7254,
+              "responseId": "id-8",
+              "duration": 0.0,
+              "ttft": 0.0,
+              "credentialId": "id-6",
+              "completedAt": 8537,
+              "contextSnapshot": {
+                "promptTokens": 6797,
+                "nonMessageTokens": 5634,
+                "toolSchemaTokens": 1883,
+                "compactionEpoch": 0
+              },
+              "errorId": "id-9"
+            }
+          ]
+        },
+        "agent": {"kind": "main", "id": "id-2", "name": "main", "depth": 0}
+      }
+    }
+  }
+]

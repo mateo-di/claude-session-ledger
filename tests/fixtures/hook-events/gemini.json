@@ -1,0 +1,158 @@
+[
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "SessionStart",
+      "timestamp": "<redacted 24 chars>",
+      "source": "startup"
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "BeforeAgent",
+      "timestamp": "<redacted 24 chars>",
+      "prompt": "<redacted 77 chars>"
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "BeforeTool",
+      "timestamp": "<redacted 24 chars>",
+      "tool_name": "write_file",
+      "tool_input": {"file_path": "/workspace/sample.txt", "content": "<redacted 16 chars>"}
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "AfterTool",
+      "timestamp": "<redacted 24 chars>",
+      "tool_name": "write_file",
+      "tool_input": {"file_path": "/workspace/sample.txt", "content": "<redacted 16 chars>"},
+      "tool_response": {
+        "llmContent": "<redacted 142 chars>",
+        "returnDisplay": {
+          "fileDiff": "<redacted 166 chars>",
+          "fileName": "<redacted 10 chars>",
+          "filePath": "<redacted 54 chars>",
+          "originalContent": "<redacted 0 chars>",
+          "newContent": "<redacted 16 chars>",
+          "diffStat": {
+            "model_added_lines": 1,
+            "model_removed_lines": 0,
+            "model_added_chars": 15,
+            "model_removed_chars": 0,
+            "user_added_lines": 0,
+            "user_removed_lines": 0,
+            "user_added_chars": 0,
+            "user_removed_chars": 0
+          },
+          "isNewFile": true,
+          "isBuildFile": false
+        }
+      }
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "BeforeTool",
+      "timestamp": "<redacted 24 chars>",
+      "tool_name": "replace",
+      "tool_input": {
+        "file_path": "/workspace/sample.txt",
+        "old_string": "<redacted 15 chars>",
+        "new_string": "<redacted 14 chars>",
+        "instruction": "<redacted 20 chars>"
+      }
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "AfterTool",
+      "timestamp": "<redacted 24 chars>",
+      "tool_name": "replace",
+      "tool_input": {
+        "file_path": "/workspace/sample.txt",
+        "old_string": "<redacted 15 chars>",
+        "new_string": "<redacted 14 chars>",
+        "instruction": "<redacted 20 chars>"
+      },
+      "tool_response": {
+        "llmContent": "<redacted 142 chars>",
+        "returnDisplay": {
+          "fileDiff": "<redacted 182 chars>",
+          "fileName": "<redacted 10 chars>",
+          "filePath": "<redacted 54 chars>",
+          "originalContent": "<redacted 16 chars>",
+          "newContent": "<redacted 15 chars>",
+          "diffStat": {
+            "model_added_lines": 1,
+            "model_removed_lines": 1,
+            "model_added_chars": 14,
+            "model_removed_chars": 15,
+            "user_added_lines": 0,
+            "user_removed_lines": 0,
+            "user_added_chars": 0,
+            "user_removed_chars": 0
+          },
+          "isNewFile": false,
+          "isBuildFile": false
+        }
+      }
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "AfterAgent",
+      "timestamp": "<redacted 24 chars>",
+      "prompt": "<redacted 77 chars>",
+      "prompt_response": "<redacted 8 chars>",
+      "stop_hook_active": false
+    }
+  },
+  {
+    "client": "gemini",
+    "entry": "task-tracking",
+    "payload": {
+      "session_id": "id-1",
+      "transcript_path": "/transcripts/session.jsonl",
+      "cwd": "/workspace",
+      "hook_event_name": "SessionEnd",
+      "timestamp": "<redacted 24 chars>",
+      "reason": "exit"
+    }
+  }
+]

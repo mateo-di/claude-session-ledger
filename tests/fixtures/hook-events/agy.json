@@ -1,0 +1,123 @@
+[
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "hookEventName": "PreInvocation",
+      "initialNumSteps": 1,
+      "invocationNum": 0,
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  },
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "hookEventName": "PreToolUse",
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "stepIdx": 3,
+      "toolCall": {
+        "args": {
+          "Content": "<redacted 20 chars>",
+          "Overwrite": true,
+          "Path": "/workspace/sample.txt"
+        },
+        "id": "id-2",
+        "name": "write_file"
+      },
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  },
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "hookEventName": "PreInvocation",
+      "initialNumSteps": 4,
+      "invocationNum": 1,
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  },
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "hookEventName": "PreToolUse",
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "stepIdx": 5,
+      "toolCall": {
+        "args": {
+          "Path": "/workspace/sample.txt",
+          "Replacement": "<redacted 25 chars>",
+          "Target": "<redacted 19 chars>"
+        },
+        "id": "id-3",
+        "name": "edit_file"
+      },
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  },
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "hookEventName": "PreInvocation",
+      "initialNumSteps": 6,
+      "invocationNum": 2,
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  },
+  {
+    "client": "agy",
+    "entry": "task-tracking",
+    "payload": {
+      "<redacted key 0>": "<redacted 79 chars>",
+      "continuationActive": false,
+      "conversationId": "id-1",
+      "cwd": "/workspace",
+      "error": "<redacted 0 chars>",
+      "executionNum": 0,
+      "fullyIdle": true,
+      "hookEventName": "Stop",
+      "lastUserInput": "<redacted 166 chars>",
+      "modelName": "<redacted 18 chars>",
+      "rootConversationId": "id-1",
+      "terminationReason": "NO_TOOL_CALL",
+      "transcriptPath": "/transcripts/session.jsonl",
+      "workspacePaths": ["/workspace"]
+    }
+  }
+]
