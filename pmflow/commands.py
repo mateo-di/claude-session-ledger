@@ -182,10 +182,103 @@ def cmd_supersede(args) -> None:
         sys.exit(1)
 
 
+def cmd_migrate(args) -> None:
+    from pmflow import migrate
+
+    migrate.dispatch_cli(args)
+
+
+def _register_migrate(subparsers) -> None:
+    existing = subparsers.choices.get("migrate")
+    if existing is None:
+        p_migrate = subparsers.add_parser("migrate", help="Migrate tracking boards or state files")
+        migrate_targets = p_migrate.add_subparsers(dest="migrate_target", required=True)
+    else:
+        migrate_targets = existing.add_subparsers(dest="migrate_target", required=False)
+
+    p_gh_linear = migrate_targets.add_parser(
+        "github-to-linear",
+        help="Non-destructively export, plan, or duplicate GitHub Projects boards into Linear",
+    )
+    actions = p_gh_linear.add_subparsers(dest="migrate_action", required=True)
+
+    p_export = actions.add_parser(
+        "export",
+        help="Read-only export of GitHub Projects boards (zero GitHub mutations)",
+    )
+    export_src = p_export.add_mutually_exclusive_group()
+    export_src.add_argument(
+        "--portfolio-config",
+        metavar="PATH",
+        help="Path to portfolio.toml (default: ~/.config/pm-flow/portfolio.toml)",
+    )
+    export_src.add_argument(
+        "--from-portfolio-snapshot",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Build offline export from portfolio.json snapshot (default: ~/.local/state/pm-flow/portfolio.json)",
+    )
+    p_export.add_argument("--output", metavar="PATH", help="Write private 0600 JSON export to PATH")
+    p_export.add_argument("--json", dest="json_output", action="store_true", help="Output structured JSON")
+    p_export.set_defaults(func=cmd_migrate)
+
+    for action_name, help_text in (
+        ("plan", "Dry-run migration plan and Linear Free quota check (zero remote writes)"),
+        ("apply", "Idempotently duplicate exported GitHub Projects boards into Linear (dry-run without --apply)"),
+    ):
+        p_act = actions.add_parser(action_name, help=help_text)
+        p_act.add_argument("--source", required=True, metavar="PATH", help="Path to exported GitHub Projects JSON")
+        p_act.add_argument("--team-id", required=True, metavar="ID", help="Target Linear Team ID")
+        p_act.add_argument(
+            "--account",
+            default="linear-workspace",
+            metavar="SLUG",
+            help="Linear workspace URL key / account slug (default: linear-workspace)",
+        )
+        p_act.add_argument(
+            "--api-key-env",
+            default="LINEAR_API_KEY",
+            metavar="VAR",
+            help="Environment variable holding the Linear API key (default: LINEAR_API_KEY)",
+        )
+        done_mode = p_act.add_mutually_exclusive_group()
+        done_mode.add_argument(
+            "--archive-done",
+            action="store_true",
+            help="Migrate done items and immediately archive them via issueArchive",
+        )
+        done_mode.add_argument(
+            "--skip-done",
+            action="store_true",
+            help="Skip done items completely during migration",
+        )
+        p_act.add_argument(
+            "--manifest",
+            metavar="PATH",
+            help="Path to private migration manifest JSON (default: ~/.local/state/pm-flow/migration-github-to-linear.json)",
+        )
+        p_act.add_argument(
+            "--allow-over-free-limit",
+            action="store_true",
+            help="Allow migration even if projected active issues exceed Linear Free limit (250)",
+        )
+        if action_name == "apply":
+            p_act.add_argument(
+                "--apply",
+                action="store_true",
+                help="Execute writes to Linear (without --apply, runs in safe dry-run mode)",
+            )
+        p_act.add_argument("--json", dest="json_output", action="store_true", help="Output structured JSON")
+        p_act.set_defaults(func=cmd_migrate)
+
+
 def register(subparsers) -> None:
     from pmflow import task_cli
 
     task_cli.register(subparsers)
+    _register_migrate(subparsers)
 
     p = subparsers.add_parser("resolve", help="Show which project a directory belongs to")
     p.add_argument("cwd", nargs="?", help="Directory (default: current)")

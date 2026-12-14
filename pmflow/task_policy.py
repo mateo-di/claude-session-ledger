@@ -6,13 +6,12 @@ import os
 import re
 import stat
 import subprocess
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 from urllib.parse import urlsplit
-
-import tomllib
 
 from pmflow.gitutil import read_common_dir, remote_key
 from pmflow.task_store import QueueOrigin, TaskError
@@ -172,6 +171,8 @@ def _tracking_destinations(conf: dict, default: str) -> tuple[dict[str, Tracking
         identities.add(("personal", "github-projects", str(legacy.get("login")).casefold(),
                         str(legacy.get("project_id"))))
     for entry in entries:
+        if not isinstance(entry, dict):
+            raise TypeError("Invalid destination")
         if set(entry) - {"id", "profile", "provider", "version", "account", "target", "board_url", "options"}:
             raise ValueError("Unknown destination setting")
         key, profile, provider, account, target = (entry[name] for name in (
@@ -272,6 +273,14 @@ class TaskPolicy(NamedTuple):
             return TrackingDestination(destination, "personal", "github-projects", 1, None, None,
                                        self.board_url, self.github)
         raise TaskError("queued_context_revoked", "The tracking destination is no longer authorized.")
+
+    def board_url_for(self, destination: str) -> str | None:
+        route = self.tracking_destination(destination)
+        if route.board_url is not None:
+            return route.board_url
+        if route.seal is None and destination == self.destination:
+            return self.board_url
+        return None
 
     def destination_for(self, project: str | None) -> str:
         return (self.project_destinations or {}).get(project, self.destination)

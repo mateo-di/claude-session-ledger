@@ -1,6 +1,6 @@
 # Personal task tracking
 
-Capture an outcome and its next step in PM Flow. Use its stable `PM-1`-style key to resume from another session, including after an interruption. The task database stores the local state and pending updates. GitHub Projects shows each confirmed update when synchronization is enabled. Project documents and session journals continue to hold plans, decisions, and evidence.
+Capture an outcome and its next step in PM Flow. Use its stable `PM-1`-style key to resume from another session, including after an interruption. The task database stores the local state and pending updates. Your configured tracking provider (GitHub Projects or [Linear](LINEAR.md)) shows each confirmed update when synchronization is enabled. Project documents and session journals continue to hold plans, decisions, and evidence.
 
 The examples use the managed `~/.local/bin/pm-scaffold.py` launcher. In a source checkout, substitute its absolute `bin/pm` path.
 
@@ -70,6 +70,36 @@ pin_cwd = "~/vscode/my-personal-repo"
 Set `board_url = "https://github.com/users/my-login/projects/1"` for `task open` on drafts. Set the board configuration before capturing the tasks you intend to publish. Changes to the trusted policy can invalidate existing bindings or the provenance of queued updates. Inspect the local queue before changing policy or destination.
 
 Turn off built-in automation that updates status or archives items during the pilot. Save operational views filtered to `Publicación PM` = `Confirmada`. Group or filter by `Estado PM`. Use a follow-up view on `Seguimiento` with `<=@today` and a recently completed view with a relative filter on `Cierre`. Check both filters in the pilot board. [GitHub Projects filters](https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/filtering-projects)
+
+## Tracking providers and plugins
+
+PM Flow decouples the task synchronization engine from individual board backends through a versioned provider registry. Inspect installed providers, contract versions, declared capabilities, and any entry-point warnings with:
+
+```sh
+pm-scaffold.py task providers --json
+```
+
+Two providers are built in: `github-projects` and `linear`. Configure any non-legacy destination with `[[destinations]]` in `tasks.toml` (and optional `[project_destinations]` entries to route individual projects to specific destinations). When the default `destination` is defined in `[[destinations]]`, omit legacy top-level `[github]` and `board_url` settings so the default destination is unambiguous.
+
+```toml
+destination = "linear-personal"
+
+[[destinations]]
+id = "linear-personal"
+profile = "personal"
+provider = "linear"
+version = 1
+account = "my-workspace"
+target = "LINEAR_TEAM_ID"
+board_url = "https://linear.app/my-workspace/team/KEY/active"
+
+[destinations.options]
+api_key_env = "LINEAR_API_KEY"
+```
+
+External Python packages can register additional providers without editing `pmflow/` by publishing an entry point under the `pmflow.tracking_providers` group that resolves to a `pmflow.task_provider.ProviderPlugin` (or a zero-argument factory returning one). Malformed or colliding entry points are isolated and reported under `warnings` without affecting built-in providers.
+
+See [LINEAR.md](LINEAR.md) for Linear credential setup, `tasks.toml` options, state and metadata mapping, Free-tier 250-issue limits, and non-destructive migration from GitHub Projects (`pm migrate github-to-linear`).
 
 ## Enable the pilot
 
