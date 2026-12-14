@@ -256,11 +256,12 @@ class ProviderRegistryTest(unittest.TestCase):
             ]
 
         registry, warnings = default_registry(include_entry_points=True, entry_points_fn=fake_entry_points)
-        self.assertEqual(registry.names(), ("github-projects", "jira-ext", "plane-ext"))
+        self.assertEqual(registry.names(), ("github-projects", "jira-ext", "linear", "plane-ext"))
         self.assertIs(registry.get("jira-ext"), direct_plugin)
         self.assertIs(registry.get("plane-ext"), factory_plugin)
         self.assertFalse(collision_ep.loaded, "Colliding entry point must not be loaded or overwrite built-in")
         self.assertEqual(registry.get("github-projects").error_prefix, "github")
+        self.assertEqual(registry.get("linear").error_prefix, "linear")
 
         by_ep = {item["entry_point"]: item["error"] for item in warnings}
         self.assertEqual(set(by_ep), {"github-projects", "broken-loader", "not-a-plugin", "INVALID-NAME"})
@@ -270,40 +271,51 @@ class ProviderRegistryTest(unittest.TestCase):
 
         descriptors = {entry["name"]: entry for entry in registry.describe()}
         self.assertEqual(descriptors["github-projects"]["source"], "builtin")
+        self.assertEqual(descriptors["linear"]["source"], "builtin")
         self.assertEqual(descriptors["jira-ext"]["source"], "entry_point")
         self.assertEqual(descriptors["plane-ext"]["source"], "entry_point")
         self.assertTrue(set(descriptors["github-projects"]["capabilities"]).issubset(CANONICAL_CAPABILITIES))
+        self.assertTrue(set(descriptors["linear"]["capabilities"]).issubset(CANONICAL_CAPABILITIES))
 
     def test_entry_points_fn_failure_is_captured_as_warning(self):
         def failing_ep(*, group: str):
             raise RuntimeError("metadata unreadable")
 
         registry, warnings = default_registry(include_entry_points=True, entry_points_fn=failing_ep)
-        self.assertEqual(registry.names(), ("github-projects",))
+        self.assertEqual(registry.names(), ("github-projects", "linear"))
         self.assertEqual(warnings, [{"entry_point": PROVIDER_ENTRY_POINT_GROUP, "error": "metadata unreadable"}])
 
     def test_registered_providers_remains_backward_compatible(self):
         providers = registered_providers()
         self.assertIn("github-projects", providers)
+        self.assertIn("linear", providers)
         plugin = providers["github-projects"]
         self.assertIsInstance(plugin, ProviderPlugin)
         self.assertEqual(plugin.version, CONTRACT_VERSION)
         self.assertEqual(plugin.error_prefix, "github")
+        linear = providers["linear"]
+        self.assertIsInstance(linear, ProviderPlugin)
+        self.assertEqual(linear.version, CONTRACT_VERSION)
+        self.assertEqual(linear.error_prefix, "linear")
+        self.assertTrue(callable(linear.validate_destination))
 
-    def test_importing_task_policy_and_default_registry_does_not_eagerly_import_github_projects(self):
+    def test_importing_task_policy_and_default_registry_does_not_eagerly_import_providers(self):
         script = (
             "import json, sys; "
             "sys.path.insert(0, sys.argv[1]); "
             "import pmflow.task_policy; "
             "from pmflow.task_provider import default_registry; "
             "default_registry(include_entry_points=False); "
-            "print(json.dumps('pmflow.github_projects' in sys.modules))"
+            "print(json.dumps({"
+            "'github': 'pmflow.github_projects' in sys.modules, "
+            "'linear': 'pmflow.linear_provider' in sys.modules"
+            "}))"
         )
         result = subprocess.run(
             [sys.executable, "-I", "-c", script, str(REPO_ROOT)],
             check=True, capture_output=True, text=True, timeout=5,
         )
-        self.assertFalse(json.loads(result.stdout))
+        self.assertEqual(json.loads(result.stdout), {"github": False, "linear": False})
 
 
 class PolicyAndSyncCustomProviderTest(unittest.TestCase):
@@ -547,12 +559,21 @@ class PolicyAndSyncCustomProviderTest(unittest.TestCase):
         self.assertIsInstance(payload["warnings"], list)
         names = [entry["name"] for entry in payload["providers"]]
         self.assertIn("github-projects", names)
+        self.assertIn("linear", names)
         gh = next(entry for entry in payload["providers"] if entry["name"] == "github-projects")
         self.assertEqual(gh["version"], CONTRACT_VERSION)
         self.assertEqual(gh["error_prefix"], "github")
         self.assertEqual(gh["source"], "builtin")
         self.assertIn("read", gh["capabilities"])
         self.assertIn("migrate_source", gh["capabilities"])
+        lin = next(entry for entry in payload["providers"] if entry["name"] == "linear")
+        self.assertEqual(lin["version"], CONTRACT_VERSION)
+        self.assertEqual(lin["error_prefix"], "linear")
+        self.assertEqual(lin["source"], "builtin")
+        self.assertEqual(
+            set(lin["capabilities"]),
+            {"read", "write", "draft", "link_issue", "projects", "project_updates", "archive", "migrate_target"},
+        )
 
         # Human output mode works too
         human = subprocess.run(
@@ -561,6 +582,7 @@ class PolicyAndSyncCustomProviderTest(unittest.TestCase):
         )
         self.assertEqual(human.returncode, 0, human.stderr or human.stdout)
         self.assertIn("github-projects", human.stdout)
+        self.assertIn("linear", human.stdout)
 
         # pm task open on a non-GitHub default destination returns its configured board_url
         configured_env = {

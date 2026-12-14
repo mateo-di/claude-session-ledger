@@ -265,9 +265,29 @@ def _connect_github(
     return connect_tracking(route, excluded_roots, factory=github_factory)
 
 
+def _connect_linear(
+    route: TrackingDestination,
+    excluded_roots: tuple[Path, ...],
+    *,
+    linear_factory: Callable | None = None,
+) -> ProviderConnection:
+    from pmflow.linear_provider import connect_tracking
+
+    if linear_factory is None:
+        return connect_tracking(route, excluded_roots)
+    return connect_tracking(route, excluded_roots, factory=linear_factory)
+
+
+def _validate_linear_destination(route: TrackingDestination) -> None:
+    from pmflow.linear_provider import validate_linear_destination
+
+    validate_linear_destination(route)
+
+
 def default_registry(
     github_factory: Callable | None = None,
     *,
+    linear_factory: Callable | None = None,
     include_entry_points: bool = True,
     entry_points_fn: Callable[..., Any] | None = None,
 ) -> tuple[ProviderRegistry, list[dict[str, str]]]:
@@ -285,12 +305,42 @@ def default_registry(
         ),
         source="builtin",
     )
+    linear_connect = (
+        _connect_linear if linear_factory is None
+        else partial(_connect_linear, linear_factory=linear_factory)
+    )
+    registry.register(
+        "linear",
+        ProviderPlugin(
+            version=CONTRACT_VERSION,
+            connect=linear_connect,
+            name="linear",
+            description="Linear team & project board tracking via GraphQL API",
+            capabilities=frozenset({
+                "read",
+                "write",
+                "draft",
+                "link_issue",
+                "projects",
+                "project_updates",
+                "archive",
+                "migrate_target",
+            }),
+            error_prefix="linear",
+            validate_destination=_validate_linear_destination,
+        ),
+        source="builtin",
+    )
     warnings: list[dict[str, str]] = []
     if include_entry_points:
         warnings = registry.load_entry_points(entry_points_fn=entry_points_fn)
     return registry, warnings
 
 
-def registered_providers(github_factory: Callable | None = None) -> dict[str, ProviderPlugin]:
-    registry, _ = default_registry(github_factory=github_factory)
+def registered_providers(
+    github_factory: Callable | None = None,
+    *,
+    linear_factory: Callable | None = None,
+) -> dict[str, ProviderPlugin]:
+    registry, _ = default_registry(github_factory=github_factory, linear_factory=linear_factory)
     return registry.as_dict()
