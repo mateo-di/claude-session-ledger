@@ -4,7 +4,7 @@
 
 Project Manager Flow (PM Flow) connects a Git repository and its worktrees to a project folder. The Claude Code plugin tracks sessions, commits and pull requests. The `pm` CLI lets you check that record from your terminal.
 
-[Install](#install) · [First project](#first-project) · [Tasks and GitHub Projects](#tasks-and-github-projects) · [Privacy](#privacy-and-safety) · [Configuration](#configuration) · [Lifecycle spec](FLOW.md)
+[Install](#install) · [First project](#first-project) · [Tasks and GitHub Projects](#tasks-and-github-projects) · [Linear](LINEAR.md) · [Privacy](#privacy-and-safety) · [Configuration](#configuration) · [Lifecycle spec](FLOW.md)
 
 ## From one session to the next
 
@@ -125,7 +125,7 @@ The last two rules only find projects directly under a project root. A nested pr
 
 Give each task a stable key and a next step. For the restore bug, you could record which backup fixture to check while the pull request is in review.
 
-First [set up a local scope](TASK-TRACKING.md#set-up-a-local-scope) and run these commands from an allowed worktree. If you intend to publish tasks, [configure the private GitHub Project](TASK-TRACKING.md#connect-a-private-github-project) **before** capturing them.
+First [set up a local scope](TASK-TRACKING.md#set-up-a-local-scope) and run these commands from an allowed worktree. If you intend to publish tasks, configure [a private GitHub Project](TASK-TRACKING.md#connect-a-private-github-project) or [Linear](LINEAR.md) **before** capturing them.
 
 ```sh
 pm task mode --hook-mode observe --sync-mode paused
@@ -139,6 +139,7 @@ Replace `PM-1` in `pm task status PM-1` with the key you receive. The local data
 
 - **Across clients** — [Bind a task to a session](TASK-TRACKING.md#work-from-a-task) to resume it later. The optional managed adapters support Claude Code, Codex and OpenCode. [Check each client in observation mode](TASK-TRACKING.md#enable-the-pilot) before enabling enforcement.
 - **On GitHub** — [Verify the board and test manual sync](TASK-TRACKING.md#enable-the-pilot) before enabling automatic sends. The [portfolio scan](TASK-TRACKING.md#reconcile-multiple-private-boards) compares private boards without writing to GitHub. [Publishing a portfolio change](TASK-TRACKING.md#review-a-single-portfolio-change) requires a separate review.
+- **On Linear and custom providers** — Connect [Linear](LINEAR.md) as a unified board (with non-destructive migration from GitHub Projects), or inspect [tracking providers and plugins](TASK-TRACKING.md#tracking-providers-and-plugins) with `pm task providers`.
 
 The [task guide](TASK-TRACKING.md) uses the managed launcher `pm-scaffold.py`. Substitute `pm` when using the CLI installed above.
 
@@ -175,7 +176,7 @@ The child sets `PM_HEADLESS=1` and `PM_DEPTH=1` to prevent recursion. Hooks skip
 
 PM Flow does not post ticket comments. The [grounding check](pmflow/gate.py) requires verbatim quotes of your own words to support a sentence. The planned adapter would record proposed comments in `shadow` mode and only auto-post grounded comments in `aligned` mode. Free-form comments, replies, ticket creation and tickets you do not own would require approval.
 
-Day close, the ticket adapter, `pm ticket` and `pm doctor` are [still planned](FLOW.md#5-not-yet-implemented). These are separate from the optional GitHub Projects integration.
+Day close, the ticket adapter, `pm ticket` and `pm doctor` are [still planned](FLOW.md#5-not-yet-implemented). These are separate from the optional GitHub Projects and Linear integrations.
 
 </details>
 
