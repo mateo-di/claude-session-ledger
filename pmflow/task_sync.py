@@ -73,8 +73,14 @@ def _provider_signature(route: TrackingDestination, connection: ProviderConnecti
     return destination_signature(connection.identity, board, encoding)
 
 
-def _route_code(route: TrackingDestination, code: str) -> str:
-    return ("github_" if route.provider == "github-projects" else "provider_") + code
+def _route_code(
+    route: TrackingDestination,
+    code: str,
+    providers: Mapping[str, ProviderPlugin] | None = None,
+) -> str:
+    plugin = providers.get(route.provider) if providers else None
+    prefix = plugin.error_prefix if plugin and plugin.error_prefix else "provider"
+    return f"{prefix}_{code}"
 
 
 def _pinned_route(policy: TaskPolicy, operation: sqlite3.Row) -> TrackingDestination:
@@ -156,23 +162,33 @@ def _values(item: Item) -> dict[str, str]:
     return {name: value for name, value in item.values.items() if name in (*_FIELDS, "publication")}
 
 
-def _same_content(payload: dict, item: Item, anchor: str) -> bool:
+def _same_content(
+    payload: dict,
+    item: Item,
+    anchor: str,
+    draft_content_type: str = "DraftIssue",
+) -> bool:
     url = payload["issue_url"]
     if url is None:
-        return item.content_type == "DraftIssue"
+        return item.content_type == draft_content_type
     return (
         item.content_type == "Issue" and item.content_id == anchor
         and item.url is not None and item.url.casefold() == url.casefold()
     )
 
 
-def _matches(delivery: sqlite3.Row, item: Item, payload: dict) -> bool:
+def _matches(
+    delivery: sqlite3.Row,
+    item: Item,
+    payload: dict,
+    draft_content_type: str = "DraftIssue",
+) -> bool:
     return (
         not item.archived
         and item.id == delivery["item_id"]
         and item.content_type == delivery["content_type"]
         and item.content_id == delivery["content_id"]
-        and _same_content(payload, item, delivery["content_id"])
+        and _same_content(payload, item, delivery["content_id"], draft_content_type=draft_content_type)
     )
 
 
@@ -184,18 +200,28 @@ class TaskSync:
         self.store = store
         self.providers = {**registered_providers(provider), **(providers or {})}
 
+    def _route_code(self, route: TrackingDestination, code: str) -> str:
+        return _route_code(route, code, self.providers)
+
     def _connect(self, policy: TaskPolicy, route: TrackingDestination) -> ProviderConnection:
         plugin = self.providers.get(route.provider)
         if plugin is None:
             raise TaskError("unsupported_provider", "The configured tracking provider is unavailable.")
         if plugin.version != route.version or route.version != CONTRACT_VERSION:
             raise TaskError("unsupported_provider_version", "The tracking provider contract version is unsupported.")
+        if plugin.validate_destination is not None:
+            try:
+                plugin.validate_destination(route)
+            except (ValueError, TypeError) as exc:
+                raise ConfigurationError(str(exc) or "Invalid tracking destination configuration.") from None
         connection = plugin.connect(route, policy.excluded_roots)
         if (set(connection.state_names) != set(STATES)
                 or len(set(connection.state_names.values())) != len(STATES)
                 or not all(connection.state_names.values())
                 or not connection.incomplete or not connection.confirmed
-                or connection.incomplete == connection.confirmed):
+                or connection.incomplete == connection.confirmed
+                or not isinstance(connection.draft_content_type, str)
+                or not connection.draft_content_type.strip()):
             raise ConfigurationError("The provider's state or publication encoding is invalid.")
         return connection
 
@@ -224,15 +250,17 @@ class TaskSync:
             connection = self._connect(policy, route)
             board = self._verify(route, connection)
         except ConfigurationError:
-            raise TaskError(_route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
+            raise TaskError(self._route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
         except ReadError:
-            raise TaskError(_route_code(route, "read_unavailable"), "Could not verify the tracking destination.") from None
+            raise TaskError(self._route_code(route, "read_unavailable"), "Could not verify the tracking destination.") from None
         result = {
             "project_id": board.id, "url": board.url, "can_update": board.can_update,
             "field_ids": {name: field.id for name, field in board.fields.items()},
         }
         if route.seal is not None:
             result.update(provider=route.provider, version=route.version, capabilities=sorted(connection.capabilities))
+        if board.metadata:
+            result["provider_metadata"] = dict(board.metadata)
         return result
 
     def status(self, task_id: str, revision: int) -> str:
@@ -277,10 +305,10 @@ class TaskSync:
                     raise ConfigurationError
                 item = connection.transport.get_item(delivery["item_id"])
             except ConfigurationError:
-                raise TaskError(_route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
+                raise TaskError(self._route_code(route, "configuration"), "Tracking destination identity or fields did not match.") from None
             except ReadError:
-                raise TaskError(_route_code(route, "read_unavailable"), "Could not verify the conflicting remote item.") from None
-            if not _matches(delivery, item, payload):
+                raise TaskError(self._route_code(route, "read_unavailable"), "Could not verify the conflicting remote item.") from None
+            if not _matches(delivery, item, payload, draft_content_type=connection.draft_content_type):
                 raise TaskError("remote_identity_changed", "The original project item must be restored first.")
             observed = _values(item)
             token = hashlib.sha256(_json([
@@ -423,9 +451,9 @@ class TaskSync:
                 if (delivery["destination"] != route.id
                         or _provider_signature(route, connection, self._verify(route, connection))
                         != delivery["board_signature"]):
-                    return {**result, "status": "unavailable", "detail": _route_code(route, "destination_changed")}
+                    return {**result, "status": "unavailable", "detail": self._route_code(route, "destination_changed")}
                 item = connection.transport.get_item(delivery["item_id"])
-                if not _matches(delivery, item, payload):
+                if not _matches(delivery, item, payload, draft_content_type=connection.draft_content_type):
                     detail = "remote_archived" if item.archived else "remote_identity_changed"
                 else:
                     observed = _values(item)
@@ -433,11 +461,11 @@ class TaskSync:
             except TaskError as error:
                 return {**result, "status": "unavailable", "detail": error.code}
             except ConfigurationError:
-                return {**result, "status": "unavailable", "detail": _route_code(route, "configuration")}
+                return {**result, "status": "unavailable", "detail": self._route_code(route, "configuration")}
             except ItemUnavailable:
                 detail = "remote_item_unavailable"
             except ReadError:
-                return {**result, "status": "unavailable", "detail": _route_code(route, "read_unavailable")}
+                return {**result, "status": "unavailable", "detail": self._route_code(route, "read_unavailable")}
 
             record = detail is not None and not read_only
             if record:
@@ -446,7 +474,7 @@ class TaskSync:
                 except TaskError as error:
                     return {**result, "status": "unavailable", "detail": error.code}
                 if current_route != route:
-                    return {**result, "status": "unavailable", "detail": _route_code(route, "destination_changed")}
+                    return {**result, "status": "unavailable", "detail": self._route_code(route, "destination_changed")}
             with self.store.transaction(write=record) as db:
                 if not self._current(db, op, synchronized=True):
                     return {**result, "status": "superseded"}
@@ -508,11 +536,14 @@ class TaskSync:
                 signature = _provider_signature(route, connection, board)
                 if delivery and (delivery["destination"] != route.id
                                  or pinned_signature not in (None, signature)):
-                    return self._record(op, "blocked", _route_code(route, "destination_changed"))
+                    return self._record(op, "blocked", self._route_code(route, "destination_changed"))
                 if attempt:
                     if attempt["step"] in _CREATE:
                         self._require(connection, "search")
-                    return self._recover(op, payload, delivery, attempt, connection.transport)
+                    return self._recover(
+                        op, payload, delivery, attempt, connection.transport,
+                        draft_content_type=connection.draft_content_type,
+                    )
                 self._require(connection, "update")
                 if delivery and delivery["item_id"]:
                     return self._project(op, payload, delivery, connection, route)
@@ -521,9 +552,9 @@ class TaskSync:
             except TaskError as error:
                 return self._record(op, "blocked", error.code)
             except ConfigurationError:
-                return self._record(op, "blocked", _route_code(route, "configuration"))
+                return self._record(op, "blocked", self._route_code(route, "configuration"))
             except ReadError:
-                return self._record(op, "review" if attempt else "pending", _route_code(route, "read_unavailable"))
+                return self._record(op, "review" if attempt else "pending", self._route_code(route, "read_unavailable"))
 
     @staticmethod
     def _current(db: sqlite3.Connection, op: sqlite3.Row, *, synchronized: bool = False) -> bool:
@@ -672,7 +703,9 @@ class TaskSync:
             if len(found) != 1:
                 return self._record(op, "conflict", "multiple_remote_matches")
             item = provider.get_item(found[0].id)
-            if item.archived or not _same_content(payload, item, anchor) or _values(item):
+            if item.archived or not _same_content(
+                payload, item, anchor, draft_content_type=connection.draft_content_type,
+            ) or _values(item):
                 return self._record(op, "conflict", "existing_remote_projection", _values(item))
             return self._adopt(op, item, signature)
 
@@ -694,14 +727,17 @@ class TaskSync:
         except MutationUncertain:
             return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
         except ConfigurationError:
-            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "configuration"), blocked=True)
+            return self._settle(op, attempt, "not_sent", detail=self._route_code(route, "configuration"), blocked=True)
         except ReadError:
-            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "write_unavailable"))
+            return self._settle(op, attempt, "not_sent", detail=self._route_code(route, "write_unavailable"))
         try:
             item = provider.get_item(result.id)
         except (ConfigurationError, ReadError):
             return self._settle(op, attempt, "uncertain", detail="create_readback_unavailable")
-        return self._created(op, payload, attempt, item, "confirmed")
+        return self._created(
+            op, payload, attempt, item, "confirmed",
+            draft_content_type=connection.draft_content_type,
+        )
 
     def _adopt(self, op: sqlite3.Row, item: Item, signature: str) -> str:
         with self.store.transaction(write=True) as db:
@@ -722,12 +758,20 @@ class TaskSync:
             )
         return "continue"
 
-    def _created(self, op, payload, attempt, item: Item, result: str) -> str:
-        if item.archived or not _same_content(payload, item, attempt["anchor"]) or _values(item):
+    def _created(
+        self, op, payload, attempt, item: Item, result: str, *,
+        draft_content_type: str = "DraftIssue",
+    ) -> str:
+        if item.archived or not _same_content(
+            payload, item, attempt["anchor"], draft_content_type=draft_content_type,
+        ) or _values(item):
             return self._settle(op, attempt, "conflict", item=item, detail="existing_remote_projection")
         return self._settle(op, attempt, result, item=item)
 
-    def _recover(self, op, payload, delivery, attempt, provider) -> str:
+    def _recover(
+        self, op, payload, delivery, attempt, provider, *,
+        draft_content_type: str = "DraftIssue",
+    ) -> str:
         if attempt["step"] in _CREATE:
             anchor = attempt["anchor"]
             found = provider.find_issue(anchor) if attempt["step"] == "link_issue" else provider.find_draft(anchor)
@@ -735,9 +779,9 @@ class TaskSync:
                 detail = "multiple_remote_matches" if found else "creation_match_not_found"
                 return self._record(op, "review", detail)
             item = provider.get_item(found[0].id)
-            return self._created(op, payload, attempt, item, "reconciled")
+            return self._created(op, payload, attempt, item, "reconciled", draft_content_type=draft_content_type)
         item = provider.get_item(delivery["item_id"])
-        if not _matches(delivery, item, payload):
+        if not _matches(delivery, item, payload, draft_content_type=draft_content_type):
             return self._settle(op, attempt, "conflict", item=item, detail="remote_identity_changed")
         values = _values(item)
         if values == json.loads(attempt["expected"]):
@@ -750,7 +794,7 @@ class TaskSync:
         provider = connection.transport
         item = provider.get_item(delivery["item_id"])
         current = _values(item)
-        if not _matches(delivery, item, payload):
+        if not _matches(delivery, item, payload, draft_content_type=connection.draft_content_type):
             return self._record(op, "conflict", "remote_identity_changed", current)
         if current != json.loads(delivery["verified"]):
             return self._record(op, "conflict", "remote_fields_changed", current)
@@ -779,10 +823,12 @@ class TaskSync:
         except MutationUncertain:
             return self._settle(op, attempt, "uncertain", detail="mutation_uncertain")
         except ConfigurationError:
-            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "configuration"), blocked=True)
+            return self._settle(op, attempt, "not_sent", detail=self._route_code(route, "configuration"), blocked=True)
         except ReadError:
-            return self._settle(op, attempt, "not_sent", detail=_route_code(route, "write_unavailable"))
-        if not _matches(delivery, updated, payload) or _values(updated) != expected:
+            return self._settle(op, attempt, "not_sent", detail=self._route_code(route, "write_unavailable"))
+        if not _matches(
+            delivery, updated, payload, draft_content_type=connection.draft_content_type,
+        ) or _values(updated) != expected:
             return self._settle(op, attempt, "conflict", item=updated, detail="remote_fields_changed")
         return self._settle(op, attempt, "confirmed", item=updated)
 

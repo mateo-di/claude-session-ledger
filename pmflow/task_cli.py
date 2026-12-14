@@ -162,11 +162,28 @@ def _public(task: dict) -> dict:
     return {key: value for key, value in task.items() if key not in ("scope", "title_key")}
 
 
+def _board_url(policy: TaskPolicy, destination: str) -> str | None:
+    if isinstance(policy, TaskPolicy):
+        return policy.board_url_for(destination)
+    route = policy.tracking_destination(destination)
+    if route.board_url is not None:
+        return route.board_url
+    if getattr(route, "seal", None) is None and destination == policy.destination:
+        return policy.board_url
+    return None
+
+
 def _run(args: argparse.Namespace) -> dict:
+    command: str = args.task_command
+    if command == "providers":
+        from pmflow.task_provider import default_registry
+
+        registry, warnings = default_registry()
+        return {"providers": registry.describe(), "warnings": warnings}
+
     from pmflow.task_sync import TaskSync
 
     store = TaskStore()
-    command: str = args.task_command
     if command == "diagnose":
         try:
             destination = TaskPolicy.load().destination
@@ -218,7 +235,7 @@ def _run(args: argparse.Namespace) -> dict:
     if command == "open":
         task = store.resume(reference, **scope)
         url = (policy.issue_url(task["issue_url"], context) if task["issue_url"]
-               else policy.tracking_destination(context.destination).board_url)
+               else _board_url(policy, task["destination"]))
         return {"task_key": task["task_key"], "url": url, "kind": "issue" if task["issue_url"] else "board"}
 
     if command == "update":
@@ -301,6 +318,14 @@ def _emit(result: dict, *, machine: bool) -> None:
             print("No matching tasks.")
     elif "url" in result and "task_key" in result:
         print(f"{result['task_key']} {result['url'] or '(local only)'}")
+    elif "providers" in result:
+        for provider in result["providers"]:
+            caps = ", ".join(provider["capabilities"])
+            print(f"{provider['name']} (v{provider['version']}, {provider['source']}) [{caps}]")
+            if provider["description"]:
+                print(f"  {provider['description']}")
+        for warning in result.get("warnings") or ():
+            print(f"WARNING ({warning['entry_point']}): {warning['error']}", file=sys.stderr)
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -356,6 +381,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     command("open", "Return the existing issue or the board URL plus local key").add_argument("reference")
     command("status", "Show the current or a specified task").add_argument("reference", nargs="?")
     command("diagnose", "Report local modes and last recognized task hook observations")
+    command("providers", "List registered task tracking providers and their capabilities")
     coordinate = command("coordinate", "Apply a coordinator lifecycle signal locally")
     coordinate.add_argument("signal", help="JSON object with v=1, a unique id per event and kind")
     coordinate.formatter_class = argparse.RawDescriptionHelpFormatter
